@@ -1,9 +1,9 @@
 program fpctools;
-
+{ This version is larger but has much better performance and is more streamlined (redundant/almost the same commands removed).}
 {$mode objfpc}{$H+}
 
 uses
-SysUtils, Classes, StrUtils, Math;
+SysUtils, Classes, StrUtils, Math, Process;
 
 const
 EXIT_BIT_SYNTAX     = 1;
@@ -12,16 +12,17 @@ EXIT_BIT_UNIMPL     = 4;
 EXIT_BIT_INCLUDE    = 8;
 EXIT_BIT_WARNING    = 16;
 
-FPCAUDIT_VERSION        = '2.9.2';
+FPCAUDIT_VERSION        = '2.9.6';
 
 FPCAUDIT_PARSER_VERSION = 2;
 JSON_SCHEMA_VERSION     = 1;
 
-CACHE_MAGIC         = 'FPAUDIT_CACHE_V23';
+CACHE_MAGIC         = 'FPAUDIT_CACHE_V25';
 CACHE_FILENAME      = '.fpaudit.cache';
 
 type
 TIntArray = array of Integer;
+TIntArrayList = array of TIntArray;
 TStringArray = array of string;
 TBoolArray = array of Boolean;
 
@@ -41,6 +42,7 @@ Text: string;
 Lower: string;
 Line: Integer;
 Col: Integer;
+KwID: Integer;
 end;
 TRawTokenArray = array of TRawToken;
 
@@ -79,6 +81,7 @@ IncludedFromFile: Integer;
 IncludedFromLine: Integer;
 FileSize: Int64;
 FileMTime: Int64;
+  FileHash: Int64;
 Lines: TStringArray;
 Tokens: TRawTokenArray;
 Comments: TCommentInfoArray;
@@ -293,6 +296,11 @@ end;
     EndCol: Integer;
   end;
   TStmtSpanArray = array of TStmtSpan;
+  TBlockSpanCacheEntry = record
+    Spans: TStmtSpanArray;
+    Ready: Boolean;
+  end;
+  TBlockSpanCache = array of TBlockSpanCacheEntry;
 
   TGlobalStmtInfo = record
     FileIdx: Integer;
@@ -309,6 +317,24 @@ end;
     Inactive: Boolean;
     Context: string;
     Text: string;
+  end;
+  TJournalEntry = record
+    Seq: Integer;
+    TimeStr: string;
+    Session: string;
+    Command: string;
+    Note: string;
+    Path: string;
+    BeforeLines: TStringArray;
+    AfterLines: TStringArray;
+    BeforeHash: string;
+    AfterHash: string;
+    { V2 metadata for selective undo / overlap tree. 0/empty = unknown/legacy. }
+    BeforeStart: Integer;   { 1-based first changed line in BeforeLines, 0 if whole-file/unknown }
+    BeforeEnd: Integer;     { 1-based last changed line in BeforeLines, inclusive }
+    AfterStart: Integer;    { 1-based first changed line in AfterLines }
+    AfterEnd: Integer;      { 1-based last changed line in AfterLines, inclusive }
+    TargetLabel: string;    { best-effort semantic target/block label }
   end;
   TGlobalStmtInfoArray = array of TGlobalStmtInfo;
 
@@ -370,6 +396,7 @@ end;
     AddInclude: Boolean;
     AddBlock: Boolean;
     ReadFullMode: string;
+    ReadFullTarget: string;
     ReadFullLine: Integer;
     FilterPattern: string;
     SearchInTarget: string;
@@ -382,6 +409,7 @@ end;
     GlobalLineMode: Boolean;
     GlobalStmtsMode: Boolean;
     DecodeGSLineMode: Boolean;
+    GSLineFullMode: Boolean;
     LineToGSMode: Boolean;
     GlobalLinesSpec: string;
     GlobalLineNum: Integer;
@@ -470,6 +498,19 @@ LastGoodStmt: TLocationInfo;
 TargetFile: string;
 OutlineMode: Boolean;
 CheckOnly: Boolean;
+CheckProjectMode: Boolean;
+CheckProjectPath: string;
+ProjectExitCode: Integer;
+BatchMode: Boolean;
+BatchPath: string;
+CompileMode: Boolean;
+CompilerOverride: string;
+RenameMode: Boolean;
+RenameOld: string; RenameCaseSensitive: Boolean; RenameExcludeBuiltins: Boolean; RenameExcludeUnit: Boolean;
+RenameNew: string;
+UsesAddMode: Boolean;
+UsesRemoveMode: Boolean;
+UsesUnit: string;
 StrictMode: Boolean;
 EditPlanTarget: string;
 EditPlanSpecified: Boolean;
@@ -483,6 +524,7 @@ CheckForward: Boolean;
   InsertAfterTarget: string;
   FilterPattern: string;
   ReadFullMode: string;
+  ReadFullTarget: string;
   ReadFullLine: Integer;
   AddInclude: Boolean;
   AddBlock: Boolean;
@@ -502,6 +544,18 @@ CheckForward: Boolean;
   LazarusProject: string;
 DeleteTarget: string;
 ReplaceTarget: string;
+    { Streamlined CLI frontend (-edit / -read) }
+    StreamTarget: string;
+    StreamAction: string;
+    StreamScope: string;
+    StreamWith: string;
+    StreamFile: string;
+    StreamMatch: string;
+    Opt: string;
+ReplacementFilePath: string;
+StrictBlockReplace: Boolean;
+StrictRangeReplace: Boolean;
+BlockReplaceSelector: string;
 ReplaceText: string;
 InsertLoc: string;
 InsertText: string;
@@ -529,7 +583,12 @@ CallersTarget: string;
 OrphansMode: Boolean;
 ShowRoutineTarget: string;
 LinesSliceSpec: string;
-SearchPattern: string;
+LinesWithReport: Boolean;
+  SearchPattern: string;
+  FromSemanticTarget: Boolean;
+  StrayListMode: Boolean;
+  StrayDeleteMode: Boolean;
+  StrayKinds: string;
 SearchInTarget: string;
 ScopeBlockIdx: Integer;
 GetBlockMode: Boolean;
@@ -548,14 +607,24 @@ GLine: TIntArray;
 GlobalStmtsMode: Boolean;
 GStmts: TGlobalStmtInfoArray;
 GSRootName: string;
+  GSBaseSegCache: array of string;
+  GSBaseSegSkip: array of Boolean;
+  GSBaseSegValid: array of Boolean;
+  GSOrdSegCache: array of string;
+  GSOrdSegValid: array of Boolean;
 GSPathArg: string;
-DecodeGSLineMode: Boolean;
+  DecodeGSLineMode: Boolean;
+  GSLineFullMode: Boolean;
+  LastEditTarget: string;
+  LastEditStart: Integer;
+  LastEditEnd: Integer;
 LineToGSMode: Boolean;
 EdgeLines: array of array of TIntArray;
 BlockEditMode: Boolean;
 BlockEditTarget: string;
 BlockEditMatch: string;
-BlockEditReplacement: string;
+  BlockEditReplacement: string;
+  LiteralReplaceText: Boolean;
 GlobalEditMode: Boolean;
 GlobalDeleteMode: Boolean;
 StmtListMode: Boolean;
@@ -574,6 +643,7 @@ FragWith: string;
 EditFileIdx: Integer;
 GiveBlockNum: Integer;
 GiveBlockSpecified: Boolean;
+EndOfOpts: Boolean;
 BlockChunkSize: Integer;
 BlockSizeSpecified: Boolean;
 WidenBlockSteps: Integer;
@@ -586,48 +656,37 @@ HideBlocks: Boolean;
 Utility, Path, JSON, Usage & Bitmask Helpers
 ============================================================================ }
 procedure CollectGlobalBlockSpans(const Blk: TLogicBlock; var Spans: TStmtSpanArray); forward;
+function LooksLikeExplicitStmtIndex(I: Integer): Boolean;
+var Dummy: Integer;
+begin
+  Result := (I + 3 <= ParamCount) and TryStrToInt(ParamStr(I + 2), Dummy) and
+             (Copy(ParamStr(I + 3), 1, 2) <> '--');
+end;
+
+function LooksLikeFlagText(const S: string): Boolean; forward;
 
 procedure AddIncSearchPath(const RawPath: string); forward;
-function GSPathAtLine(FileIdx, Line: Integer): string; forward;
+function GSPathAtLine(FileIdx, Line: Integer; Col: Integer = 0): string; forward;
 function GSLocationTag(FileIdx, Line: Integer): string; forward;
 function ContainsIdentCI(const Text, Ident: string): Boolean; forward;
-function IsCommentOnlyLine(FIdx, LineNum: Integer): Boolean; forward;
-procedure AddIncSearchPaths(const RawPaths: string); forward;
+
 procedure AddIncSearchPathsRelative(const RawPaths, BaseDir: string); forward;
 
 procedure AddUniqueString(var Arr: TStringArray; const S: string); forward;
 procedure AutoLoadLazarusProjectPaths; forward;
-function BytePosSuffix(FileIdx, StartLine, EndLine: Integer; ForwardOnly: Boolean): string; forward;
-function CmdLineHasWarnUnused: Boolean; forward;
+
 procedure CollectLazarusProjectsInDir(const Dir: string; var OutList: TStringArray); forward;
 function ExpandLazarusPathMacros(const S, ProjDir: string): string; forward;
-function FlowCallHead(const Callee: string): string; forward;
-function FormatFlowCallString(const Callee, ArgsS: string; CloseAsItem: Boolean): string; forward;
-function FormatFlowExprString(const S: string): string; forward;
-function FormatFlowExprStringAsItem(const S: string): string; forward;
-function FormatRoutineFlow(const Kind, Name, RetType: string; const Params: TUsageItemArray; Terminate: Boolean): string; forward;
-function FormatUsageFlow(const Item: TUsageItem): string; forward;
-function GetFileByteOffset(FileIdx, LineNum, ColNum: Integer): Int64; forward;
-function GetLineEndByteOffset(FileIdx, LineNum: Integer): Int64; forward;
+
 function IsDeclaredRoutineName(const Name: string): Boolean; forward;
-function IsNumericLiteralText(const T: string): Boolean; forward;
-function IsQuotedLiteral(const T: string): Boolean; forward;
-function IsSimpleScalarTypeName(const T: string): Boolean; forward;
+
 function IsSysRoutineName(const Name: string): Boolean; forward;
 procedure LoadLazarusProjectIncludePaths(const ProjectFile: string); forward;
-function QuoteFlowDataLiteral(const S: string): string; forward;
-function QuoteFlowDataLiteralTyped(const S, TypeHint: string): string; forward;
-function RoutineUsesDeclaredName(const R: TRoutineInfo; const DeclName: string): Boolean; forward;
-procedure RunHeuristicChecks; forward;
+
 procedure RunStrictChecks; forward;
-function SplitTopLevelCSV(const S: string): TStringArray; forward;
+
 function StripIncQuotes(const S: string): string; forward;
-function TryExtractSimpleCall(const S: string; out Callee, ArgsS, Tail: string): Boolean; forward;
-function TryResolveIncCandidate(const BaseDir, CleanName: string): string; forward;
-function TypeHasSummary(const TD: TTypeDecl): string; forward;
-function UsageRefersToName(const UsageName, DeclName: string): Boolean; forward;
-function ExtractPropNameType(const D: string; out N, Tn: string): Boolean; forward;
-function ExtractMethodName(const Detail, Name: string): string; forward;
+
 
 function MaxIntVal(A, B: Integer): Integer;
 begin
@@ -661,30 +720,83 @@ else
 Result := ',';
 end;
 
+{ Convert a display path to a SARIF-compatible file URI. }
+function SarifUri(const Path: string): string;
+var S: string;
+begin
+  S := StringReplace(Path, '\', '/', [rfReplaceAll]);
+  if (Length(S) >= 2) and (S[2] = ':') then
+    Result := 'file:///' + S
+  else if (S <> '') and (S[1] = '/') then
+    Result := 'file://' + S
+  else
+    Result := S;
+end;
+
+{ Validate a UTF-8 sequence starting at S[I]; return its byte length (1 if invalid). }
+function Utf8SeqLen(const S: string; I: Integer): Integer;
+var B: Byte;
+begin
+  if I > Length(S) then begin Result := 0; Exit; end;
+  B := Ord(S[I]);
+  if B < $80 then Result := 1
+  else if (B and $E0) = $C0 then
+  begin
+    if (I + 1 <= Length(S)) and ((Ord(S[I + 1]) and $C0) = $80) then Result := 2
+    else Result := 1;
+  end
+  else if (B and $F0) = $E0 then
+  begin
+    if (I + 2 <= Length(S)) and ((Ord(S[I + 1]) and $C0) = $80) and
+       ((Ord(S[I + 2]) and $C0) = $80) then Result := 3
+    else Result := 1;
+  end
+  else if (B and $F8) = $F0 then
+  begin
+    if (I + 3 <= Length(S)) and ((Ord(S[I + 1]) and $C0) = $80) and
+       ((Ord(S[I + 2]) and $C0) = $80) and ((Ord(S[I + 3]) and $C0) = $80) then Result := 4
+    else Result := 1;
+  end
+  else Result := 1;
+end;
+
 function JsonEscape(const S: string): string;
 var
-I: Integer;
-Ch: Char;
+  I, L: Integer;
+  Ch: Char;
 begin
-Result := '';
-for I := 1 to Length(S) do
-begin
-Ch := S[I];
-case Ch of
-'"':  Result := Result + '"';
-'\':  Result := Result + '\\';
-#8:   Result := Result + '\\b';
-#9:   Result := Result + '\\t';
-#10:  Result := Result + '\\n';
-#12:  Result := Result + '\\f';
-#13:  Result := Result + '\\r';
-else
-if Ord(Ch) < 32 then
-Result := Result + '\\u' + LowerCase(IntToHex(Ord(Ch), 4))
-else
-Result := Result + Ch;
-end;
-end;
+  Result := '';
+  I := 1;
+  while I <= Length(S) do
+  begin
+    Ch := S[I];
+    case Ch of
+      '"':  Result := Result + '\"';
+      '\':  Result := Result + '\\';
+      #8:   Result := Result + '\b';
+      #9:   Result := Result + '\t';
+      #10:  Result := Result + '\n';
+      #12:  Result := Result + '\f';
+      #13:  Result := Result + '\r';
+    else
+      if Ord(Ch) < 32 then
+        Result := Result + '\u' + LowerCase(IntToHex(Ord(Ch), 4))
+      else if Ord(Ch) < 128 then
+        Result := Result + Ch
+      else
+      begin
+        L := Utf8SeqLen(S, I);
+        if L > 1 then
+        begin
+          Result := Result + Copy(S, I, L);
+          Inc(I, L - 1);
+        end
+        else
+          Result := Result + '\u00' + LowerCase(IntToHex(Ord(Ch), 2));
+      end;
+    end;
+    Inc(I);
+  end;
 end;
 
 function StrContainsCI(const Haystack, Needle: string): Boolean;
@@ -766,6 +878,21 @@ finally
 SysUtils.FindClose(SR);
 end;
 end;
+end;
+
+function ComputeFileHash(const S: string): Int64;
+var
+  I: Integer;
+  H: Int64;
+begin
+  { FNV-1a 64-bit. }
+  H := Int64(-3750763034362895579);
+  for I := 1 to Length(S) do
+  begin
+    H := H xor Ord(S[I]);
+    H := H * 1099511628211;
+  end;
+  Result := H;
 end;
 
 procedure SetLocation(var Loc: TLocationInfo; const ADesc: string;
@@ -881,29 +1008,96 @@ SL.Free;
 end;
 end;
 
+const
+  SRC_FILE_CACHE_MAX = 10 * 1024 * 1024;
+
+var
+  SrcFileCachePath: array of string;
+  SrcFileCacheContent: array of string;
+  SrcFileCacheBytes: Int64 = 0;
+
+procedure InvalidateSrcFileCache(const FilePath: string);
+var I: Integer; NPath: string;
+begin
+  NPath := NormalizePath(FilePath);
+  for I := 0 to High(SrcFileCachePath) do
+    if SameText(SrcFileCachePath[I], NPath) then
+    begin
+      Dec(SrcFileCacheBytes, Length(SrcFileCacheContent[I]));
+      if SrcFileCacheBytes < 0 then SrcFileCacheBytes := 0;
+      SrcFileCachePath[I] := '';
+      SrcFileCacheContent[I] := '';
+      Exit;
+    end;
+end;
+
+function TryReadSrcFileCache(const FilePath: string; out Content: string): Boolean;
+var I: Integer; NPath: string;
+begin
+  Result := False;
+  NPath := NormalizePath(FilePath);
+  for I := 0 to High(SrcFileCachePath) do
+    if SameText(SrcFileCachePath[I], NPath) then
+    begin
+      Content := SrcFileCacheContent[I];
+      Result := True;
+      Exit;
+    end;
+end;
+
+procedure StoreSrcFileCache(const FilePath, Content: string);
+var I, N: Integer; NPath: string;
+begin
+  if Length(Content) > SRC_FILE_CACHE_MAX then Exit;
+  NPath := NormalizePath(FilePath);
+  for I := 0 to High(SrcFileCachePath) do
+    if SameText(SrcFileCachePath[I], NPath) then
+    begin
+      Dec(SrcFileCacheBytes, Length(SrcFileCacheContent[I]));
+      SrcFileCacheContent[I] := Content;
+      Inc(SrcFileCacheBytes, Length(Content));
+      Exit;
+    end;
+  if SrcFileCacheBytes + Length(Content) > SRC_FILE_CACHE_MAX then Exit;
+  N := Length(SrcFileCachePath);
+  SetLength(SrcFileCachePath, N + 1);
+  SetLength(SrcFileCacheContent, N + 1);
+  SrcFileCachePath[N] := NPath;
+  SrcFileCacheContent[N] := Content;
+  Inc(SrcFileCacheBytes, Length(Content));
+end;
+
 function ReadEntireFile(const FilePath: string; out Content: string): Boolean;
 var
-FS: TFileStream;
-Sz: Int64;
+  FS: TFileStream;
+  Sz: Int64;
 begin
-Result := False;
-Content := '';
-if not FileExists(FilePath) then
-Exit;
-try
-FS := TFileStream.Create(FilePath, fmOpenRead or fmShareDenyNone);
-try
-Sz := FS.Size;
-SetLength(Content, Sz);
-if Sz > 0 then
-FS.ReadBuffer(Content[1], Sz);
-Result := True;
-finally
-FS.Free;
-end;
-except
-Result := False;
-end;
+  Result := False;
+  Content := '';
+  if TryReadSrcFileCache(FilePath, Content) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if not FileExists(FilePath) then
+    Exit;
+  try
+    FS := TFileStream.Create(FilePath, fmOpenRead or fmShareDenyNone);
+    try
+      Sz := FS.Size;
+      SetLength(Content, Sz);
+      if Sz > 0 then
+        FS.ReadBuffer(Content[1], Sz);
+      Result := True;
+    finally
+      FS.Free;
+    end;
+  except
+    Result := False;
+    Content := '';
+  end;
+  if Result then
+    StoreSrcFileCache(FilePath, Content);
 end;
 
 { ============================================================================
@@ -916,9 +1110,303 @@ Result := (Ch in ['A'..'Z', 'a'..'z', '_']);
 end;
 
 function IsAlnumOrUnderscore(Ch: Char): Boolean;
+
 begin
 Result := (Ch in ['A'..'Z', 'a'..'z', '0'..'9', '_']);
 end;
+
+{ --- Universal string helpers: one quote-aware scanner, thin wrappers --- }
+
+{ LowerAscii: fast ASCII-only case folding for keyword comparison. }
+function LowerAscii(const S: string): string;
+var I: Integer;
+begin
+  Result := S;
+  for I := 1 to Length(Result) do
+    if (Result[I] >= 'A') and (Result[I] <= 'Z') then
+      Result[I] := Chr(Ord(Result[I]) + 32);
+end;
+
+{ ScanNextSep: one shared scanner for all separator queries.
+  Quote characters are never separators; a doubled quote inside a quoted
+  string is consumed as a pair so separators inside strings are ignored.
+  StartPos is 1-based; FoundPos=0 and FoundCh=#0 when nothing is found. }
+procedure ScanNextSep(const Input, Seps: string; StartPos: Integer;
+  out FoundPos: Integer; out FoundCh: Char);
+var
+  I, Len: Integer;
+  Quote: Char;
+begin
+  FoundPos := 0;
+  FoundCh := #0;
+  Len := Length(Input);
+  Quote := #0;
+  I := StartPos;
+  if I < 1 then I := 1;
+  while I <= Len do
+  begin
+    if Quote <> #0 then
+    begin
+      if Input[I] = Quote then
+      begin
+        if (I < Len) and (Input[I + 1] = Quote) then
+          Inc(I)
+        else
+          Quote := #0;
+      end;
+    end
+    else if (Input[I] = '''') or (Input[I] = '"') then
+      Quote := Input[I]
+    else if Pos(Input[I], Seps) > 0 then
+    begin
+      FoundPos := I;
+      FoundCh := Input[I];
+      Exit;
+    end;
+    Inc(I);
+  end;
+end;
+
+function NextSepPos(const Input, Seps: string; StartPos: Integer): Integer;
+var C: Char;
+begin
+  ScanNextSep(Input, Seps, StartPos, Result, C);
+end;
+
+function FindNextSep(const Input, Seps: string; StartPos: Integer): Char;
+var P: Integer;
+begin
+  ScanNextSep(Input, Seps, StartPos, P, Result);
+end;
+
+{ LastSepPos and SepCount reuse the same quote rules in one forward pass. }
+function LastSepPos(const Input, Seps: string; StartPos: Integer): Integer;
+var
+  I, Len: Integer;
+  Quote: Char;
+begin
+  Result := 0;
+  Len := Length(Input);
+  Quote := #0;
+  I := StartPos;
+  while I <= Len do
+  begin
+    if Quote <> #0 then
+    begin
+      if Input[I] = Quote then
+      begin
+        if (I < Len) and (Input[I + 1] = Quote) then
+          Inc(I)
+        else
+          Quote := #0;
+      end;
+    end
+    else if (Input[I] = '''') or (Input[I] = '"') then
+      Quote := Input[I]
+    else if Pos(Input[I], Seps) > 0 then
+      Result := I;
+    Inc(I);
+  end;
+end;
+
+function SepCount(const Input, Seps: string): Integer;
+var
+  I, Len: Integer;
+  Quote: Char;
+begin
+  Result := 0;
+  Len := Length(Input);
+  Quote := #0;
+  I := 1;
+  while I <= Len do
+  begin
+    if Quote <> #0 then
+    begin
+      if Input[I] = Quote then
+      begin
+        if (I < Len) and (Input[I + 1] = Quote) then
+          Inc(I)
+        else
+          Quote := #0;
+      end;
+    end
+    else if (Input[I] = '''') or (Input[I] = '"') then
+      Quote := Input[I]
+    else if Pos(Input[I], Seps) > 0 then
+      Inc(Result);
+    Inc(I);
+  end;
+end;
+
+{ Strip/StripEnd: plain character-set removal, deliberately NOT quote-aware. }
+function Strip(const Input, Remove: string): string;
+var P: Integer;
+begin
+  P := 1;
+  while (P <= Length(Input)) and (Pos(Input[P], Remove) > 0) do Inc(P);
+  Result := Copy(Input, P, MaxInt);
+end;
+
+function StripEnd(const Input, Remove: string): string;
+var P: Integer;
+begin
+  P := Length(Input);
+  while (P >= 1) and (Pos(Input[P], Remove) > 0) do Dec(P);
+  Result := Copy(Input, 1, P);
+end;
+
+function GetNext(const Input, Seps: string): string;
+var S: string; N: Integer;
+begin
+  S := Strip(Input, Seps);
+  N := NextSepPos(S, Seps, 1);
+  if N = 0 then Result := S else Result := Copy(S, 1, N - 1);
+end;
+
+function GetAfter(const Input, Seps: string): string;
+var N: Integer;
+begin
+  N := NextSepPos(Input, Seps, 1);
+  if N = 0 then Result := Input
+  else Result := Strip(Copy(Input, N + 1, MaxInt), Seps);
+end;
+
+function GetLast(const Input, Seps: string): string;
+var N: Integer;
+begin
+  N := LastSepPos(Input, Seps, 1);
+  if N = 0 then Result := Input else Result := Copy(Input, N + 1, MaxInt);
+end;
+
+{ MatchWord: classify a token against a comma-separated list of expected
+  words, case-insensitively. Returns the matched word in original case. }
+function MatchWord(const Token, Words: string): string;
+var
+  LToken, LWords, Pat: string;
+  P: Integer;
+begin
+  Result := '';
+  if (Token = '') or (Words = '') then Exit;
+  LToken := LowerAscii(Token);
+  LWords := ',' + LowerAscii(Words) + ',';
+  Pat := ',' + LToken + ',';
+  P := Pos(Pat, LWords);
+  if P > 0 then
+    Result := Copy(Words, P, Length(Token));
+end;
+
+{ MatchWordIndex: 1-based position of the matched word in Words, or 0.
+  'begin,end,if' + 'end' -> 2. For direct case-label dispatch. }
+function MatchWordIndex(const Token, Words: string): Integer;
+var
+  LToken, LWords: string;
+  P, I: Integer;
+begin
+  Result := 0;
+  if (Token = '') or (Words = '') then Exit;
+  LToken := LowerAscii(Token);
+  LWords := ',' + LowerAscii(Words) + ',';
+  P := Pos(',' + LToken + ',', LWords);
+  if P = 0 then Exit;
+  Result := 1;
+  for I := 1 to P - 1 do
+    if LWords[I] = ',' then Inc(Result);
+end;
+
+{ ReadQuotedString: consume a quoted literal at P and return its unescaped
+  content ('' -> '). P ends just past the closing quote. }
+function ReadQuotedString(const S: string; var P: Integer): string;
+var Q: Char;
+begin
+  Result := '';
+  if (P < 1) or (P > Length(S)) then Exit;
+  Q := S[P];
+  if (Q <> '''') and (Q <> '"') then Exit;
+  Inc(P);
+  while P <= Length(S) do
+  begin
+    if S[P] = Q then
+    begin
+      if (P < Length(S)) and (S[P + 1] = Q) then
+      begin
+        Result := Result + Q;
+        Inc(P, 2);
+      end
+      else
+      begin
+        Inc(P);
+        Exit;
+      end;
+    end
+    else
+    begin
+      Result := Result + S[P];
+      Inc(P);
+    end;
+  end;
+end;
+
+{ FlattenLines: collapse CR/LF runs into spaces so a multi-line construct can
+  be tokenized with GetNext/GetAfter using comma/semicolon separators. }
+function FlattenLines(const S: string): string;
+var T: string;
+begin
+  T := StringReplace(S, #13#10, ' ', [rfReplaceAll]);
+  T := StringReplace(T, #10, ' ', [rfReplaceAll]);
+  T := StringReplace(T, #13, ' ', [rfReplaceAll]);
+  Result := Strip(T, ' ');
+end;
+
+{ RunHelperSelfTest: direct assertions for the universal string helpers. }
+
+
+{ Shared CLI error exit: keeps the 124 WriteLn+Halt sites consistent. }
+procedure ErrHalt(const Msg: string);
+begin
+  WriteLn(ErrOutput, Msg);
+  Halt(1);
+end;
+function NextArgOrFail(var I: Integer; const Msg: string): string;
+begin
+  if I + 1 > ParamCount then
+  begin
+    WriteLn(ErrOutput, Msg);
+    Halt(1);
+  end;
+  Inc(I);
+  Result := ParamStr(I);
+end;
+procedure RunHelperSelfTest;
+var
+  S, R: string;
+  P: Integer;
+begin
+  R := 'PASS';
+  S := 'this is a test:to show how the functions work';
+  if GetNext(S, ':') + FindNextSep(S, ':', 1) + GetAfter(S, ':') <> S then R := 'FAIL';
+  if GetNext('test string', ' ') + GetAfter('test string', ' ') <> 'teststring' then R := 'FAIL';
+  if GetNext('function hello:string;', ' ;') <> 'function' then R := 'FAIL';
+  if GetAfter('function hello:string;', ' ;') <> 'hello:string;' then R := 'FAIL';
+  if GetLast('function hello:string;', ': ') <> 'string;' then R := 'FAIL';
+  if SepCount('function hello:string;', ' ') <> 1 then R := 'FAIL';
+  if NextSepPos('function hello:string;', ' :();', 1) <> 9 then R := 'FAIL';
+  if MatchWord('Function', 'begin,function,procedure') <> 'function' then R := 'FAIL';
+  if MatchWordIndex('end', 'begin,end,if') <> 2 then R := 'FAIL';
+  if Strip('    function test;  ', ' ') <> 'function test;  ' then R := 'FAIL';
+  if StripEnd('    function test;  ', ' ') <> '    function test;' then R := 'FAIL';
+  if GetNext(S, '') <> S then R := 'FAIL';
+  if GetAfter(S, '') <> S then R := 'FAIL';
+  P := 1;
+  if ReadQuotedString('''it''''s''', P) <> 'it''s' then R := 'FAIL';
+  if GetNext('function hello:string;', '(') <> 'function hello:string;' then R := 'FAIL';
+  WriteLn(Output, 'String helper self-test: ', R);
+end;
+
+const
+  { Shared block keyword sets - one source of truth for all block-depth scans }
+  BLOCK_OPEN_WORDS = 'begin,case,try,repeat,asm';
+  BLOCK_CLOSE_WORDS = 'end,until';
+
 
 
 function LexPascalSourceEx(const Src: string; var Comments: TCommentInfoArray): TRawTokenArray; forward;
@@ -975,6 +1463,40 @@ begin
   Result := LexPascalSourceEx(Src, Dummy);
 end;
 
+const
+  { Compact keyword bytecode: one small ID per reserved word used by the hot
+    span-collection loops; 0 means "not one of these". IDs are grouped so
+    category tests are range checks (1..5 block-open, 6..7 block-close). }
+  KW_BEGIN = 1;
+  KW_CASE = 2;
+  KW_TRY = 3;
+  KW_REPEAT = 4;
+  KW_ASM = 5;
+  KW_END = 6;
+  KW_UNTIL = 7;
+  KW_THEN = 8;
+  KW_DO = 9;
+  KW_ELSE = 10;
+  KEYWORD_TEXT: array[1..10] of string = (
+    'begin', 'case', 'try', 'repeat', 'asm', 'end', 'until', 'then', 'do', 'else');
+
+function KeywordIDOf(const L: string): Integer;
+begin
+  Result := 0;
+  case Length(L) of
+    2: if L = 'do' then Result := KW_DO;
+    3: if L = 'end' then Result := KW_END
+       else if L = 'asm' then Result := KW_ASM
+       else if L = 'try' then Result := KW_TRY;
+    4: if L = 'case' then Result := KW_CASE
+       else if L = 'then' then Result := KW_THEN
+       else if L = 'else' then Result := KW_ELSE;
+    5: if L = 'begin' then Result := KW_BEGIN
+       else if L = 'until' then Result := KW_UNTIL;
+    6: if L = 'repeat' then Result := KW_REPEAT;
+  end;
+end;
+
 function LexPascalSourceEx(const Src: string; var Comments: TCommentInfoArray): TRawTokenArray;
 var
 Len, PosIdx, LineNum, LineStart, StartP, SLine, SCol, TokCount, Depth: Integer;
@@ -991,6 +1513,9 @@ Result[TokCount].Text := AText;
 Result[TokCount].Lower := LowerCase(AText);
 Result[TokCount].Line := ALine;
 Result[TokCount].Col := ACol;
+Result[TokCount].KwID := KeywordIDOf(Result[TokCount].Lower);
+if Result[TokCount].KwID > 0 then
+Result[TokCount].Lower := KEYWORD_TEXT[Result[TokCount].KwID];
 Inc(TokCount);
 end;
 
@@ -1341,6 +1866,7 @@ FI.DisplayName := DispName;
 FI.IncludedFromFile := FromFile;
 FI.IncludedFromLine := FromLine;
 GetFileStamp(NormPath, FI.FileSize, FI.FileMTime);
+  FI.FileHash := ComputeFileHash(Src);
 SplitSourceLines(Src, FI.Lines);
 Idx := Length(State.Files);
 CurLexFile := Idx;
@@ -1364,7 +1890,7 @@ if CleanName = '' then
 Exit;
 
 CleanName := StringReplace(CleanName, '/', DirectorySeparator, [rfReplaceAll]);
-CleanName := StringReplace(CleanName, '', DirectorySeparator, [rfReplaceAll]);
+CleanName := StringReplace(CleanName, '\', DirectorySeparator, [rfReplaceAll]);
 
 { 1. Directory of the including file }
 if (FromFileIdx >= 0) and (FromFileIdx < Length(State.Files)) then
@@ -1536,6 +2062,48 @@ FS.ReadBuffer(M.FileIdx, SizeOf(Integer));
 FS.ReadBuffer(M.Line, SizeOf(Integer));
 end;
 
+procedure WriteStringArray(FS: TFileStream; const A: TStringArray);
+var
+  I, Cnt: Int32;
+begin
+  Cnt := Length(A);
+  FS.WriteBuffer(Cnt, SizeOf(Cnt));
+  for I := 0 to Cnt - 1 do
+    WriteStr(FS, A[I]);
+end;
+
+function ReadStringArray(FS: TFileStream): TStringArray;
+var
+  I, Cnt: Int32;
+begin
+  Result := nil;
+  FS.ReadBuffer(Cnt, SizeOf(Cnt));
+  SetLength(Result, Cnt);
+  for I := 0 to Cnt - 1 do
+    Result[I] := ReadStr(FS);
+end;
+
+procedure WriteIntArrayList(FS: TFileStream; const A: TIntArray);
+var
+  I, Cnt: Int32;
+begin
+  Cnt := Length(A);
+  FS.WriteBuffer(Cnt, SizeOf(Cnt));
+  for I := 0 to Cnt - 1 do
+    FS.WriteBuffer(A[I], SizeOf(Integer));
+end;
+
+function ReadIntArrayList(FS: TFileStream): TIntArray;
+var
+  I, Cnt: Int32;
+begin
+  Result := nil;
+  FS.ReadBuffer(Cnt, SizeOf(Cnt));
+  SetLength(Result, Cnt);
+  for I := 0 to Cnt - 1 do
+    FS.ReadBuffer(Result[I], SizeOf(Integer));
+end;
+
 procedure SaveAuditCache;
 var
 FS: TFileStream;
@@ -1550,10 +2118,8 @@ try
 WriteStr(FS, CACHE_MAGIC);
 WriteStr(FS, NormalizePath(Options.TargetFile));
 
-  Cnt := Length(IncPaths);
-  FS.WriteBuffer(Cnt, SizeOf(Cnt));
-  for I := 0 to Cnt - 1 do
-    WriteStr(FS, IncPaths[I]);
+  WriteStringArray(FS, IncPaths);
+
 
   Cnt := Length(State.Files);
   FS.WriteBuffer(Cnt, SizeOf(Cnt));
@@ -1564,7 +2130,8 @@ WriteStr(FS, NormalizePath(Options.TargetFile));
     FS.WriteBuffer(State.Files[I].IncludedFromFile, SizeOf(Integer));
     FS.WriteBuffer(State.Files[I].IncludedFromLine, SizeOf(Integer));
     FS.WriteBuffer(State.Files[I].FileSize, SizeOf(Int64));
-    FS.WriteBuffer(State.Files[I].FileMTime, SizeOf(Int64));
+FS.WriteBuffer(State.Files[I].FileMTime, SizeOf(Int64));
+    FS.WriteBuffer(State.Files[I].FileHash, SizeOf(Int64));
   end;
 
   Cnt := Length(State.TreeEdges);
@@ -1578,6 +2145,7 @@ WriteStr(FS, NormalizePath(Options.TargetFile));
     FS.WriteBuffer(State.TreeEdges[I].TargetFileIdx, SizeOf(Integer));
     WriteStr(FS, State.TreeEdges[I].InsideRoutine);
     FS.WriteBuffer(State.TreeEdges[I].AlreadyIncluded, SizeOf(Boolean));
+    WriteStr(FS, State.TreeEdges[I].Resolution);
   end;
 
   Cnt := Length(State.Diags);
@@ -1680,10 +2248,8 @@ WriteStr(FS, NormalizePath(Options.TargetFile));
     FS.WriteBuffer(State.LogicBlocks[I].StartLine, SizeOf(Integer));
     FS.WriteBuffer(State.LogicBlocks[I].EndFileIdx, SizeOf(Integer));
     FS.WriteBuffer(State.LogicBlocks[I].EndLine, SizeOf(Integer));
-    SubCnt := Length(State.LogicBlocks[I].Children);
-    FS.WriteBuffer(SubCnt, SizeOf(SubCnt));
-    for J := 0 to SubCnt - 1 do
-      FS.WriteBuffer(State.LogicBlocks[I].Children[J], SizeOf(Integer));
+    WriteIntArrayList(FS, State.LogicBlocks[I].Children);
+
   end;
 finally
   FS.Free;
@@ -1702,6 +2268,7 @@ FS: TFileStream;
 I, J, Cnt, SubCnt: Int32;
 CurSz, CurMt: Int64;
 KindOrd: Byte;
+  FileSrc, CachedIncPaths: TStringArray;
 begin
 Result := False;
 if Options.NoCacheMode then
@@ -1720,17 +2287,19 @@ CachedRoot := ReadStr(FS);
 if not SameFilePath(CachedRoot, NormalizePath(Options.TargetFile)) then
 Exit;
 
-  FS.ReadBuffer(Cnt, SizeOf(Cnt));
-  if Cnt <> Length(IncPaths) then
+  CachedIncPaths := ReadStringArray(FS);
+  if Length(CachedIncPaths) <> Length(IncPaths) then
     Exit;
-  for I := 0 to Cnt - 1 do
-    if not SameFilePath(ReadStr(FS), IncPaths[I]) then
+  for I := 0 to High(CachedIncPaths) do
+    if not SameFilePath(CachedIncPaths[I], IncPaths[I]) then
       Exit;
+
 
   FS.ReadBuffer(Cnt, SizeOf(Cnt));
   if Cnt <= 0 then
     Exit;
   SetLength(State.Files, Cnt);
+    SetLength(FileSrc, Cnt);
   for I := 0 to Cnt - 1 do
   begin
     State.Files[I].FilePath := ReadStr(FS);
@@ -1738,7 +2307,8 @@ Exit;
     FS.ReadBuffer(State.Files[I].IncludedFromFile, SizeOf(Integer));
     FS.ReadBuffer(State.Files[I].IncludedFromLine, SizeOf(Integer));
     FS.ReadBuffer(State.Files[I].FileSize, SizeOf(Int64));
-    FS.ReadBuffer(State.Files[I].FileMTime, SizeOf(Int64));
+FS.ReadBuffer(State.Files[I].FileMTime, SizeOf(Int64));
+    FS.ReadBuffer(State.Files[I].FileHash, SizeOf(Int64));
 
     if not GetFileStamp(State.Files[I].FilePath, CurSz, CurMt) then
     begin
@@ -1750,13 +2320,29 @@ Exit;
       SetLength(State.Files, 0);
       Exit;
     end;
+    { Content-hash guard: catches same-size edits within a DOS-time slot. }
+    begin
+      Src := '';
+      if ReadEntireFile(State.Files[I].FilePath, Src) then
+        if ComputeFileHash(Src) <> State.Files[I].FileHash then
+        begin
+          SetLength(State.Files, 0);
+          Exit;
+        end;
+    end;
+    FileSrc[I] := Src;
   end;
 
   { Reload source lines and tokens for fast slicing & token search }
   for I := 0 to High(State.Files) do
   begin
-    if not ReadEntireFile(State.Files[I].FilePath, Src) then
-      Exit;
+    Src := FileSrc[I];
+    if (Length(Src) = 0) and (State.Files[I].FileSize > 0) then
+      if not ReadEntireFile(State.Files[I].FilePath, Src) then
+      begin
+        SetLength(State.Files, 0);
+        Exit;
+      end;
     SplitSourceLines(Src, State.Files[I].Lines);
     State.Files[I].Tokens := LexPascalSource(Src);
   end;
@@ -1772,6 +2358,7 @@ Exit;
     FS.ReadBuffer(State.TreeEdges[I].TargetFileIdx, SizeOf(Integer));
     State.TreeEdges[I].InsideRoutine := ReadStr(FS);
     FS.ReadBuffer(State.TreeEdges[I].AlreadyIncluded, SizeOf(Boolean));
+    State.TreeEdges[I].Resolution := ReadStr(FS);
   end;
 
   FS.ReadBuffer(Cnt, SizeOf(Cnt));
@@ -1874,10 +2461,8 @@ Exit;
     FS.ReadBuffer(State.LogicBlocks[I].StartLine, SizeOf(Integer));
     FS.ReadBuffer(State.LogicBlocks[I].EndFileIdx, SizeOf(Integer));
     FS.ReadBuffer(State.LogicBlocks[I].EndLine, SizeOf(Integer));
-    FS.ReadBuffer(SubCnt, SizeOf(SubCnt));
-    SetLength(State.LogicBlocks[I].Children, SubCnt);
-    for J := 0 to SubCnt - 1 do
-      FS.ReadBuffer(State.LogicBlocks[I].Children[J], SizeOf(Integer));
+    State.LogicBlocks[I].Children := ReadIntArrayList(FS);
+
   end;
 
   Result := True;
@@ -2226,7 +2811,7 @@ end;
   ordered covering of each file. }
 procedure RebuildContainerHierarchy;
 var
-  B, C, Best, BestSpan, Span, D, Pass: Integer;
+  B, C, Best, BestSpan, Span, D, Pass, BFile, BStart, BEnd, OrigFile: Integer;
   NewParent: TIntArray;
   Changed: Boolean;
 begin
@@ -2236,16 +2821,29 @@ begin
     NewParent[B] := -1;
     Best := -1;
     BestSpan := MaxInt;
+    { Map an include-file block to the directive line in its including file so
+      cross-file containment can still produce correct semantic paths. }
+    BFile := State.LogicBlocks[B].FileIdx;
+    BStart := State.LogicBlocks[B].StartLine;
+    BEnd := State.LogicBlocks[B].EndLine;
+    OrigFile := BFile;
+    if (OrigFile >= 0) and (OrigFile < Length(State.Files)) then
+      if State.Files[OrigFile].IncludedFromFile >= 0 then
+      begin
+        BFile := State.Files[OrigFile].IncludedFromFile;
+        BStart := State.Files[OrigFile].IncludedFromLine;
+        BEnd := BStart;
+      end;
     for C := 0 to High(State.LogicBlocks) do
     begin
       if C = B then Continue;
-      if State.LogicBlocks[C].FileIdx <> State.LogicBlocks[B].FileIdx then Continue;
-      if State.LogicBlocks[C].EndFileIdx <> State.LogicBlocks[B].EndFileIdx then Continue;
-      if (State.LogicBlocks[C].StartLine <= State.LogicBlocks[B].StartLine) and
-         (State.LogicBlocks[C].EndLine >= State.LogicBlocks[B].EndLine) then
+      if State.LogicBlocks[C].FileIdx <> BFile then Continue;
+      if State.LogicBlocks[C].EndFileIdx <> BFile then Continue;
+      if (State.LogicBlocks[C].StartLine <= BStart) and
+         (State.LogicBlocks[C].EndLine >= BEnd) then
       begin
-        if (State.LogicBlocks[C].StartLine < State.LogicBlocks[B].StartLine) or
-           (State.LogicBlocks[C].EndLine > State.LogicBlocks[B].EndLine) or
+        if (State.LogicBlocks[C].StartLine < BStart) or
+           (State.LogicBlocks[C].EndLine > BEnd) or
            (C < B) then
         begin
           Span := State.LogicBlocks[C].EndLine - State.LogicBlocks[C].StartLine;
@@ -2314,12 +2912,22 @@ State.Forwards[N].ImplFileIdx := -1;
 State.Forwards[N].ImplLine := 0;
 end;
 
-procedure LinkForwardImplementation(const AName: string; ImplFile, ImplLine: Integer);
+function SigParams(const S: string): string;
+var
+  P: Integer;
+begin
+  P := Pos('(', S);
+  if P > 0 then
+    Result := Copy(S, P, MaxInt)
+  else
+    Result := '';
+end;
+procedure LinkForwardImplementation(const AName, ASig: string; ImplFile, ImplLine: Integer);
 var
 I, DotPos: Integer;
 ShortName: string;
 begin
-DotPos := LastDelimiter('.', AName);
+DotPos := LastSepPos(AName, '.', 1);
 if DotPos > 0 then
 ShortName := Copy(AName, DotPos + 1, MaxInt)
 else
@@ -2328,7 +2936,7 @@ ShortName := AName;
 for I := 0 to High(State.Forwards) do
 if (State.Forwards[I].ImplFileIdx < 0) and
 (SameText(State.Forwards[I].Name, AName) or
-SameText(State.Forwards[I].Name, ShortName)) then
+    SameText(State.Forwards[I].Name, ShortName)) and ((ASig = '') or (State.Forwards[I].Signature = '') or SameText(SigParams(State.Forwards[I].Signature), SigParams(ASig))) then
 begin
 State.Forwards[I].ImplFileIdx := ImplFile;
 State.Forwards[I].ImplLine := ImplLine;
@@ -2451,35 +3059,211 @@ begin
     if SameText(DefineNames[I], N) then begin Result := True; Exit; end;
 end;
 
-function EvalCondKeyword(const Kw, Arg: string): Boolean;
-var LArg, N: string; P: Integer;
-begin
-  LArg := LowerCase(Trim(Arg));
-  if Kw = 'ifdef' then
-    Result := IsDefineSet(Arg)
-  else if Kw = 'ifndef' then
-    Result := not IsDefineSet(Arg)
-  else if Kw = 'if' then
+{ Evaluate a {$IF ...} / {$ELSEIF ...} expression: defined(X), not, and, or,
+  parentheses, true/false.  Tokens are split with NextSepPos using space and
+  parentheses as separators; parenthesis groups recurse.  Unrecognised syntax
+  evaluates to True. }
+{ Evaluate a {$IF ...} / {$ELSEIF ...} expression in one pass.  Tokenise with
+  string helpers, resolve defined/undefined/declared/option at first ')',
+  and evaluate with an on-the-fly operator/value stack (shunting-yard, no
+  two-pass substitution).  Precedence: not > and > or/xor.  Unknown tokens
+  are conservative true. }
+{ Forward: declared() resolution uses the symbol table populated by the parser. }
+function IsDeclaredSymbol(const Name: string): Boolean; forward;
+function EvalCondExpr(const Expr: string): Boolean;
+type
+  TOpArray = array of Char;
+  TValArray = array of Boolean;
+var
+  S, Tok, Ident: string;
+  P, Sep, Q: Integer;
+  V: Boolean;
+  HasUnknown: Boolean;
+  Ops: TOpArray;
+  Vals: TValArray;
+
+  function Prec(Op: Char): Integer;
   begin
-    if Copy(LArg, 1, 8) = 'defined(' then
+    case Op of
+      'n': Result := 3;
+      'a': Result := 2;
+      'o', 'x': Result := 1;
+    else
+      Result := 0;
+    end;
+  end;
+
+  procedure PushVal(AVal: Boolean);
+  begin
+    SetLength(Vals, Length(Vals) + 1);
+    Vals[High(Vals)] := AVal;
+  end;
+
+  function PopVal: Boolean;
+  begin
+    if Length(Vals) = 0 then begin Result := True; Exit; end;
+    Result := Vals[High(Vals)];
+    SetLength(Vals, Length(Vals) - 1);
+  end;
+
+  procedure PushOp(Op: Char);
+  begin
+    SetLength(Ops, Length(Ops) + 1);
+    Ops[High(Ops)] := Op;
+  end;
+
+  function PopOp: Char;
+  begin
+    if Length(Ops) = 0 then begin Result := #0; Exit; end;
+    Result := Ops[High(Ops)];
+    SetLength(Ops, Length(Ops) - 1);
+  end;
+
+  procedure ApplyOp(Op: Char);
+  var A, B: Boolean;
+  begin
+    if Op = 'n' then begin PushVal(not PopVal); Exit; end;
+    B := PopVal;
+    A := PopVal;
+    case Op of
+      'a': PushVal(A and B);
+      'o': PushVal(A or B);
+      'x': PushVal(A xor B);
+    else
+      PushVal(True);
+    end;
+  end;
+
+  procedure ReduceWhile(Op: Char);
+  begin
+    while (Length(Ops) > 0) and (Ops[High(Ops)] <> '(') and
+          (Prec(Ops[High(Ops)]) >= Prec(Op)) do
+      ApplyOp(PopOp);
+  end;
+
+begin
+  S := LowerAscii(Trim(Expr));
+  HasUnknown := False;
+  SetLength(Ops, 0);
+  SetLength(Vals, 0);
+  P := 1;
+  while P <= Length(S) do
+  begin
+    if (S[P] = ' ') or (S[P] = #9) then begin Inc(P); Continue; end;
+    if S[P] = '(' then begin PushOp('('); Inc(P); Continue; end;
+    if S[P] = ')' then
     begin
-      P := Pos(')', LArg);
-      if P > 8 then N := Trim(Copy(Arg, 9, P - 9)) else N := '';
-      Result := IsDefineSet(N);
-    end
-    else if Copy(LArg, 1, 12) = 'not defined(' then
+      while (Length(Ops) > 0) and (Ops[High(Ops)] <> '(') do ApplyOp(PopOp);
+      if (Length(Ops) > 0) and (Ops[High(Ops)] = '(') then PopOp;
+      Inc(P);
+      Continue;
+    end;
+    Sep := NextSepPos(S, ' ()'#9, P);
+    if Sep = 0 then Sep := Length(S) + 1;
+    Tok := MatchWord(GetNext(Copy(S, P, MaxInt), ' ()'#9),
+      'not,and,or,xor,true,false,defined,undefined,declared,option');
+    if Tok = '' then
     begin
-      P := Pos(')', LArg);
-      if P > 12 then N := Trim(Copy(Arg, 13, P - 13)) else N := '';
-      Result := not IsDefineSet(N);
+      { Unknown identifier/value: conservative true. }
+      PushVal(True); HasUnknown := True;
+      P := Sep;
+      Continue;
+    end;
+    if (Tok = 'true') or (Tok = 'false') then
+    begin
+      PushVal(Tok = 'true');
+      P := Sep;
+      Continue;
+    end;
+    if Tok = 'not' then begin PushOp('n'); P := Sep; Continue; end;
+    if (Tok = 'and') or (Tok = 'or') or (Tok = 'xor') then
+    begin
+      if Tok = 'and' then ReduceWhile('a') else if Tok = 'xor' then ReduceWhile('x') else ReduceWhile('o');
+      if Tok = 'and' then PushOp('a') else if Tok = 'xor' then PushOp('x') else PushOp('o');
+      P := Sep;
+      Continue;
+    end;
+    { Builtin: defined/undefined/declared/option ( identifier ) }
+    if (Sep <= Length(S)) and (S[Sep] = '(') then
+    begin
+      Q := NextSepPos(S, ')', Sep + 1);
+      if Q = 0 then begin PushVal(True); P := Length(S) + 1; Continue; end;
+      Ident := Strip(GetNext(GetAfter(Copy(S, Sep, MaxInt), '('), ')'), ' '#9);
+      if Tok = 'defined' then V := IsDefineSet(Ident)
+      else if Tok = 'undefined' then V := not IsDefineSet(Ident)
+      else if Tok = 'declared' then V := IsDeclaredSymbol(Ident)
+      else begin V := True; HasUnknown := True; end;
+      PushVal(V);
+      P := Q + 1;
     end
     else
-      Result := True;
-  end
+    begin
+      PushVal(True);
+      P := Sep;
+    end;
+  end;
+  while Length(Ops) > 0 do
+  begin
+    if Ops[High(Ops)] = '(' then begin PopOp; Continue; end;
+    ApplyOp(PopOp);
+  end;
+  if HasUnknown then Result := True
+  else if Length(Vals) > 0 then Result := Vals[0] else Result := True;
+end;
+
+{ Evaluate {$IFOPT X+}/{$IFOPT X-} against FPC's default option set for
+  {$mode objfpc}. Unknown options are treated as True (conservative). }
+function IsOptSet(const Opt: string): Boolean;
+var
+  S, Letter, Sign: string;
+  DefaultOn: Boolean;
+begin
+  S := Strip(Opt, ' ' + #9);
+  if Length(S) < 2 then begin Result := True; Exit; end;
+  Letter := UpperCase(Copy(S, 1, 1));
+  Sign := Copy(S, 2, 1);
+  { Default option states for {$mode objfpc} (no -g/-Sa/etc.). }
+  case Letter of
+    'D': DefaultOn := False;   { debug info }
+    'M': DefaultOn := False;   { type info }
+    'R': DefaultOn := False;   { range checks }
+    'Q': DefaultOn := False;   { overflow checks }
+    'S': DefaultOn := False;   { stack frames }
+    'I': DefaultOn := True;    { I/O checks }
+    'O': DefaultOn := False;   { optimizations }
+    'C': DefaultOn := False;   { assertions }
+    'P': DefaultOn := True;    { open strings }
+    'T': DefaultOn := False;   { typed address }
+    'V': DefaultOn := True;    { var string checks }
+    'X': DefaultOn := True;    { extended syntax }
+    'H': DefaultOn := True;    { huge strings }
+    'W': DefaultOn := True;    { warnings }
+  else
+    Result := True; Exit;
+  end;
+  if Sign = '+' then
+    Result := DefaultOn
+  else if Sign = '-' then
+    Result := not DefaultOn
   else
     Result := True;
 end;
 
+function EvalCondKeyword(const Kw, Arg: string): Boolean;
+var LKw: string;
+begin
+  LKw := LowerAscii(Kw);
+  if LKw = 'ifdef' then
+    Result := EvalCondExpr('defined(' + Arg + ')')
+  else if LKw = 'ifndef' then
+    Result := not EvalCondExpr('defined(' + Arg + ')')
+  else if (LKw = 'if') or (LKw = 'elseif') or (LKw = 'elif') then
+    Result := EvalCondExpr(Arg)
+  else if LKw = 'ifopt' then
+    Result := IsOptSet(Arg)
+  else
+    Result := True;
+end;
 function CondParentActive: Boolean;
 var I: Integer;
 begin
@@ -2488,98 +3272,93 @@ begin
     if not CondStack[I].Active then begin Result := False; Exit; end;
 end;
 
-{ True when a source line sits in a branch disabled by conditional directives. }
-function IsLineCondInactive(FIdx, Line: Integer): Boolean;
+{ Parent active state excluding the current (top) conditional level. Used when
+  re-evaluating that level for {$ELSE}/{$ELSEIF}: the top's own Active value is
+  the branch being replaced, so it must not be included in the parent test. }
+function CondBranchParentActive: Boolean;
+var I: Integer;
+begin
+  Result := True;
+  for I := 0 to High(CondStack) - 1 do
+    if not CondStack[I].Active then begin Result := False; Exit; end;
+end;
+
+
+{ Parse-time conditional activity marks: (file, first line, active).
+  Recorded in source order so inactive flags do not depend on the final
+  DefineNames state after {$UNDEF}/{$DEFINE} later in the file. }
 var
-  Toks: TRawTokenArray;
-  I, P, Len, K: Integer;
-  S, Kw, Arg: string;
-  TakenArr, ActiveArr: TBoolArray;
-  ParentActive, Cond: Boolean;
+  CondMarkFile: TIntArray;
+  CondMarkLine: TIntArray;
+  CondMarkActive: TBoolArray;
+
+procedure AddCondMark(FIdx, Line: Integer; Active: Boolean);
+var I: Integer;
+begin
+  for I := 0 to High(CondMarkFile) do
+    if (CondMarkFile[I] = FIdx) and (CondMarkLine[I] = Line) then
+    begin
+      CondMarkActive[I] := Active;
+      Exit;
+    end;
+  SetLength(CondMarkFile, Length(CondMarkFile) + 1);
+  SetLength(CondMarkLine, Length(CondMarkLine) + 1);
+  SetLength(CondMarkActive, Length(CondMarkActive) + 1);
+  CondMarkFile[High(CondMarkFile)] := FIdx;
+  CondMarkLine[High(CondMarkLine)] := Line;
+  CondMarkActive[High(CondMarkActive)] := Active;
+end;
+
+{ Current working directory with trailing separator, computed once per run.
+  Used by TTreeEdge.Resolution detection for every include edge. }
+var
+  CachedCwdWithSep: string = '';
+  ParsedIncludeFiles: TIntArray;
+
+function CwdWithSep: string;
+begin
+  if CachedCwdWithSep = '' then
+    CachedCwdWithSep := IncludeTrailingPathDelimiter(GetCurrentDir);
+  Result := CachedCwdWithSep;
+end;
+
+
+
+function IsLineCondInactive(FIdx, Line: Integer): Boolean;
+var I, Best: Integer;
 begin
   Result := False;
   if (FIdx < 0) or (FIdx >= Length(State.Files)) then Exit;
-  Toks := State.Files[FIdx].Tokens;
-  SetLength(TakenArr, 0);
-  SetLength(ActiveArr, 0);
-  for I := 0 to High(Toks) do
-  begin
-    if Toks[I].Line > Line then Break;
-    if Toks[I].Kind <> tkDirective then Continue;
-    S := Trim(Toks[I].Text);
-    Len := Length(S);
-    P := 1;
-    while (P <= Len) and IsAlnumOrUnderscore(S[P]) do Inc(P);
-    Kw := LowerCase(Copy(S, 1, P - 1));
-    Arg := Trim(Copy(S, P, MaxInt));
-    ParentActive := True;
-    for K := 0 to High(ActiveArr) do
-      if not ActiveArr[K] then begin ParentActive := False; Break; end;
-    if (Kw = 'ifdef') or (Kw = 'ifndef') or (Kw = 'if') or (Kw = 'ifopt') then
-    begin
-      Cond := EvalCondKeyword(Kw, Arg);
-      SetLength(TakenArr, Length(TakenArr) + 1);
-      SetLength(ActiveArr, Length(ActiveArr) + 1);
-      TakenArr[High(TakenArr)] := Cond;
-      ActiveArr[High(ActiveArr)] := ParentActive and Cond;
-    end
-    else if (Kw = 'elseif') or (Kw = 'elif') then
-    begin
-      if Length(ActiveArr) > 0 then
-      begin
-        Cond := EvalCondKeyword(Kw, Arg);
-        ActiveArr[High(ActiveArr)] := ParentActive and
-          (not TakenArr[High(TakenArr)]) and Cond;
-        if Cond then TakenArr[High(TakenArr)] := True;
-      end;
-    end
-    else if Kw = 'else' then
-    begin
-      if Length(ActiveArr) > 0 then
-      begin
-        ActiveArr[High(ActiveArr)] := ParentActive and
-          (not TakenArr[High(TakenArr)]);
-        TakenArr[High(TakenArr)] := True;
-      end;
-    end
-    else if (Kw = 'endif') or (Kw = 'ifend') then
-    begin
-      if Length(ActiveArr) > 0 then
-      begin
-        SetLength(ActiveArr, Length(ActiveArr) - 1);
-        SetLength(TakenArr, Length(TakenArr) - 1);
-      end;
-    end;
-  end;
-  for K := 0 to High(ActiveArr) do
-    if not ActiveArr[K] then begin Result := True; Exit; end;
+  Best := -1;
+  for I := 0 to High(CondMarkFile) do
+    if (CondMarkFile[I] = FIdx) and (CondMarkLine[I] <= Line) then
+      if (Best < 0) or (CondMarkLine[I] > CondMarkLine[Best]) then
+        Best := I;
+  if Best >= 0 then
+    Result := not CondMarkActive[Best];
 end;
 
-procedure HandleCompilerDirective(FileIdx: Integer; const Tok: TRawToken;
+procedure HandleCompilerDirectiveInner(FileIdx: Integer; const Tok: TRawToken;
 var Ctx: TParseContext);
 var
 S, Kw, Arg, Resolved, Disp: string;
-  P, Len, ExistingIdx, TargetIdx, A: Integer;
+  ExistingIdx, TargetIdx, A: Integer;
   Cond: Boolean;
+  AlreadyParsed: Boolean;
 Edge: TTreeEdge;
 SubCtx: TParseContext;
 CondItem: TCondIfItem;
 begin
-S := Trim(Tok.Text);
+  S := Strip(StringReplace(Tok.Text, #9, ' ', [rfReplaceAll]), ' ');
 if S = '' then
 Exit;
-
-Len := Length(S);
-P := 1;
-while (P <= Len) and IsAlnumOrUnderscore(S[P]) do
-Inc(P);
-Kw := LowerCase(Copy(S, 1, P - 1));
-Arg := Trim(Copy(S, P, MaxInt));
+Kw := LowerAscii(GetNext(S, ' '));
+Arg := Strip(GetAfter(S, ' '), ' ' + #9);
 
 { Conditional compilation tracking }
 if (Kw = 'ifdef') or (Kw = 'ifndef') or (Kw = 'if') or (Kw = 'ifopt') then
 begin
-  CondItem.Directive := '{$' + Copy(S, 1, P - 1) + '}';
+  CondItem.Directive := '{$' + GetNext(S, ' ') + '}';
   CondItem.SeenElse := False;
   CondItem.Taken := EvalCondKeyword(Kw, Arg);
   CondItem.Active := CondParentActive and CondItem.Taken;
@@ -2600,7 +3379,7 @@ begin
   else
   begin
     Cond := EvalCondKeyword(Kw, Arg);
-    CondStack[High(CondStack)].Active := CondParentActive and
+CondStack[High(CondStack)].Active := CondBranchParentActive and
       (not CondStack[High(CondStack)].Taken) and Cond;
     if Cond then CondStack[High(CondStack)].Taken := True;
   end;
@@ -2614,7 +3393,7 @@ begin
       'Misplaced {$ELSE} without matching {$IFDEF}/{$IF}')
   else
   begin
-    CondStack[High(CondStack)].Active := CondParentActive and
+CondStack[High(CondStack)].Active := CondBranchParentActive and
       (not CondStack[High(CondStack)].Taken);
     CondStack[High(CondStack)].Taken := True;
     CondStack[High(CondStack)].SeenElse := True;
@@ -2635,19 +3414,19 @@ end;
 { Symbol definitions }
 if (Kw = 'define') and (Arg <> '') then
 begin
-
-  AddDefineName(Arg);
+  if CondParentActive then AddDefineName(Arg);
   Exit;
 end;
 if (Kw = 'undef') and (Arg <> '') then
 begin
-  for A := 0 to High(DefineNames) do
-    if SameText(DefineNames[A], Arg) then
-    begin
-      DefineNames[A] := DefineNames[High(DefineNames)];
-      SetLength(DefineNames, Length(DefineNames) - 1);
-      Break;
-    end;
+  if CondParentActive then
+    for A := 0 to High(DefineNames) do
+      if SameText(DefineNames[A], Arg) then
+      begin
+        DefineNames[A] := DefineNames[High(DefineNames)];
+        SetLength(DefineNames, Length(DefineNames) - 1);
+        Break;
+      end;
   Exit;
 end;
 
@@ -2657,14 +3436,14 @@ if ((Kw = 'i') or (Kw = 'include')) and (Arg <> '') and
 begin
 if (Ctx.ActiveRoutineIdx >= 0) and (Ctx.ActiveRoutineIdx < Length(State.Routines)) then
 AppendUsage(State.Routines[Ctx.ActiveRoutineIdx].Includes,
-'{$' + Copy(S, 1, P - 1) + ' ' + Arg + '}', FileIdx, Tok.Line);
+'{$' + GetNext(S, ' ') + ' ' + Arg + '}', FileIdx, Tok.Line);
 
 Resolved := ResolveIncludeFile(Arg, FileIdx);
 if Resolved = '' then
 begin
   Edge.ParentFileIdx := FileIdx;
   Edge.ParentLine := Tok.Line;
-  Edge.EdgeKind := '{$' + Copy(S, 1, P - 1) + '}';
+  Edge.EdgeKind := '{$' + GetNext(S, ' ') + '}';
   Edge.TargetDisplay := Arg;
   Edge.TargetFileIdx := -1;
   if Ctx.ActiveRoutineIdx >= 0 then
@@ -2692,18 +3471,27 @@ if ExistingIdx >= 0 then
 
 Disp := MakeRelativeDisplay(Resolved);
 TargetIdx := LoadAndLexFile(Resolved, Disp, FileIdx, Tok.Line);
+  if TargetIdx >= 0 then AddCondMark(TargetIdx, 1, CondParentActive);
 if TargetIdx < 0 then
   Exit;
 
 Edge.ParentFileIdx := FileIdx;
 Edge.ParentLine := Tok.Line;
-Edge.EdgeKind := '{$' + Copy(S, 1, P - 1) + '}';
+Edge.EdgeKind := '{$' + GetNext(S, ' ') + '}';
 Edge.TargetDisplay := State.Files[TargetIdx].DisplayName;
 Edge.TargetFileIdx := TargetIdx;
+  if SameText(ExtractFilePath(Resolved), CwdWithSep) and
+     (not SameText(IncludeTrailingPathDelimiter(ExtractFilePath(State.Files[FileIdx].FilePath)), CwdWithSep)) then
+    Edge.Resolution := 'cwd'
+  else
+    Edge.Resolution := 'include';
 if Ctx.ActiveRoutineIdx >= 0 then
   Edge.InsideRoutine := State.Routines[Ctx.ActiveRoutineIdx].Name
 else
   Edge.InsideRoutine := '';
+  AlreadyParsed := False;
+  for A := 0 to High(ParsedIncludeFiles) do
+    if ParsedIncludeFiles[A] = TargetIdx then begin AlreadyParsed := True; Break; end;
 Edge.AlreadyIncluded := (ExistingIdx >= 0);
 SetLength(State.TreeEdges, Length(State.TreeEdges) + 1);
 State.TreeEdges[High(State.TreeEdges)] := Edge;
@@ -2712,13 +3500,40 @@ SubCtx := Ctx;
 SubCtx.ActiveFiles := Copy(Ctx.ActiveFiles);
 SetLength(SubCtx.ActiveFiles, Length(SubCtx.ActiveFiles) + 1);
 SubCtx.ActiveFiles[High(SubCtx.ActiveFiles)] := TargetIdx;
-ParseFileTokens(TargetIdx, SubCtx);
-Ctx.InInterface := SubCtx.InInterface;
+  if not AlreadyParsed then
+  begin
+    ParseFileTokens(TargetIdx, SubCtx);
+    SetLength(ParsedIncludeFiles, Length(ParsedIncludeFiles) + 1);
+    ParsedIncludeFiles[High(ParsedIncludeFiles)] := TargetIdx;
+    Ctx.InInterface := SubCtx.InInterface;
+  end;
 
 
 end;
 end;
 
+{ Wrapper: record conditional activity for subsequent lines in this file after
+  each directive, so inactive flags reflect source order, not final defines. }
+procedure HandleCompilerDirective(FileIdx: Integer; const Tok: TRawToken;
+  var Ctx: TParseContext);
+begin
+  HandleCompilerDirectiveInner(FileIdx, Tok, Ctx);
+  AddCondMark(FileIdx, Tok.Line + 1, CondParentActive);
+end;
+
+
+{ Shared by the six token-scanning loops: consume a compiler directive at Idx
+  and advance. Returns True when a directive was consumed. }
+function SkipDirectiveIfNeeded(const Toks: TRawTokenArray; var Idx: Integer;
+  FileIdx: Integer; var Ctx: TParseContext): Boolean;
+begin
+  Result := False;
+  if (Idx < 0) or (Idx >= Length(Toks)) then Exit;
+  if Toks[Idx].Kind <> tkDirective then Exit;
+  HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
+  Inc(Idx);
+  Result := True;
+end;
 procedure ParseParamOrVarGroup(const Toks: TRawTokenArray; StartIdx, EndIdx,
 FileIdx: Integer; var OutList: TUsageItemArray);
 var
@@ -2812,7 +3627,7 @@ end;
 
 procedure ParseRoutineHeadAndDirectives(const Toks: TRawTokenArray; var Idx: Integer;
 FileIdx: Integer; out OutKind, OutName, OutRetType, OutFullSig: string;
-out OutParams: TUsageItemArray; out OutIsExternal, OutIsForward: Boolean);
+out OutParams: TUsageItemArray; out OutIsExternal, OutIsForward, OutIsAbstract: Boolean);
 var
 Count, StartIdx, CloseP, ColonPos, RetEnd, SemiPos, DirEnd, DirDepth: Integer;
 DirLow: string;
@@ -2875,6 +3690,7 @@ Inc(Idx);
 OutFullSig := FormatExprSlice(Toks, StartIdx, MaxIntVal(StartIdx, SemiPos - 1), -1, False);
 OutIsExternal := False;
 OutIsForward := False;
+OutIsAbstract := False;
 
 { Consume trailing routine directives: forward; external; inline; virtual; override; overload; cdecl; stdcall; }
 while Idx < Count do
@@ -2893,12 +3709,14 @@ if (DirLow = 'forward') or (DirLow = 'external') or (DirLow = 'inline') or
 (DirLow = 'overload') or (DirLow = 'reintroduce') or (DirLow = 'static') or
 (DirLow = 'cdecl') or (DirLow = 'stdcall') or (DirLow = 'register') or
 (DirLow = 'pascal') or (DirLow = 'safecall') or (DirLow = 'assembler') or
-(DirLow = 'nostackframe') or (DirLow = 'deprecated') or (DirLow = 'public') then
+(DirLow = 'nostackframe') or (DirLow = 'deprecated') then
 begin
 if DirLow = 'external' then
 OutIsExternal := True;
 if DirLow = 'forward' then
 OutIsForward := True;
+if DirLow = 'abstract' then
+OutIsAbstract := True;
 DirEnd := Idx;
 DirDepth := 0;
 { Skip to the directive's terminating ';', ignoring ';' nested in
@@ -2947,7 +3765,7 @@ TName, TKind, MKind, MName, MSig, MRet: string;
 TD: TTypeDecl;
 MItem: TMemberItem;
 MParams: TUsageItemArray;
-MExt, MFwd: Boolean;
+MExt, MFwd, MAbstract: Boolean;
 begin
 Count := Length(Toks);
 Inc(Idx); { skip 'type' }
@@ -2955,11 +3773,7 @@ Inc(Idx); { skip 'type' }
 while Idx < Count do
 begin
 if Toks[Idx].Kind = tkDirective then
-begin
-HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
-Inc(Idx);
-Continue;
-end;
+if SkipDirectiveIfNeeded(Toks, Idx, FileIdx, Ctx) then Continue;
 if Toks[Idx].Kind = tkLexError then
 begin
 AddDiagnostic(FileIdx, Toks[Idx].Line, Toks[Idx].Col, EXIT_BIT_SYNTAX, Toks[Idx].Text);
@@ -3036,17 +3850,14 @@ begin
   while (Idx < Count) and (Toks[Idx].Lower <> 'end') do
   begin
     if Toks[Idx].Kind = tkDirective then
-    begin
-      HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
-      Inc(Idx);
-      Continue;
-    end;
+    if SkipDirectiveIfNeeded(Toks, Idx, FileIdx, Ctx) then Continue;
     if (Toks[Idx].Lower = 'private') or (Toks[Idx].Lower = 'protected') or
        (Toks[Idx].Lower = 'public') or (Toks[Idx].Lower = 'published') or
        (Toks[Idx].Lower = 'strict') then
     begin
       Inc(Idx);
       Continue;
+    end;
     if (Toks[Idx].Lower = 'var') or (Toks[Idx].Lower = 'threadvar') or
        (Toks[Idx].Lower = 'const') then
     begin Inc(Idx); Continue; end;
@@ -3055,6 +3866,11 @@ begin
     begin Inc(Idx, 2); Continue; end;
     SkipAttributeGroups(Toks, Idx, Count);
     if Idx >= Count then Break;
+    if (Toks[Idx].Lower = 'class') and (Idx + 3 < Count) and
+       (Toks[Idx+1].Lower = 'helper') and (Toks[Idx+2].Lower = 'for') then
+    begin
+      Inc(Idx, 4);
+      Continue;
     end;
     if (Toks[Idx].Lower = 'class') and (Idx + 1 < Count) and
        IsRoutineStarter(Toks[Idx + 1].Lower) then
@@ -3063,7 +3879,7 @@ begin
     if IsRoutineStarter(Toks[Idx].Lower) then
     begin
       MNameIdx := Toks[Idx].Line;
-      ParseRoutineHeadAndDirectives(Toks, Idx, FileIdx, MKind, MName, MRet, MSig, MParams, MExt, MFwd);
+ParseRoutineHeadAndDirectives(Toks, Idx, FileIdx, MKind, MName, MRet, MSig, MParams, MExt, MFwd, MAbstract);
       MItem.Name := MName;
       MItem.Detail := MSig;
       MItem.ValueExpr := '';
@@ -3072,7 +3888,7 @@ begin
       MItem.Line := MNameIdx;
       SetLength(TD.Methods, Length(TD.Methods) + 1);
       TD.Methods[High(TD.Methods)] := MItem;
-      RecordForwardDecl(TName + '.' + MName, MKind, MSig, FileIdx, MNameIdx, not MExt);
+RecordForwardDecl(TName + '.' + MName, MKind, MSig, FileIdx, MNameIdx, not (MExt or MAbstract));
       Continue;
     end;
 
@@ -3223,11 +4039,7 @@ Inc(Idx); { skip 'var' / 'const' / 'resourcestring' / 'threadvar' }
 while Idx < Count do
 begin
 if Toks[Idx].Kind = tkDirective then
-begin
-HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
-Inc(Idx);
-Continue;
-end;
+if SkipDirectiveIfNeeded(Toks, Idx, FileIdx, Ctx) then Continue;
 if Toks[Idx].Kind = tkLexError then
 begin
 AddDiagnostic(FileIdx, Toks[Idx].Line, Toks[Idx].Col, EXIT_BIT_SYNTAX, Toks[Idx].Text);
@@ -3293,6 +4105,10 @@ Chain, VType, FmtVar, RhsFmt, ArgsFmt: string;
 HadSubscript: Boolean;
 Ctx: TParseContext;
 begin
+  Ctx.InInterface := False;
+  Ctx.ActiveRoutineIdx := RtnIdx;
+  Ctx.ActiveBlockIdx := -1;
+  SetLength(Ctx.ActiveFiles, 0);
 if (RtnIdx < 0) or (RtnIdx >= Length(State.Routines)) then
 Exit;
 
@@ -3416,77 +4232,89 @@ Inc(I);
 end;
 end;
 
+{ ============================================================================
+  Structured statement parser.
+
+  ParseCompoundBlock owns the begin..end it is called on. Every other
+  construct is parsed by ParseStatement, which accepts any statement-start
+  token, so nested try/for/if/case/repeat bodies resolve into proper logic
+  blocks. ParseStatementSequence stops at (but never consumes) one of the
+  tokens in StopSet; closing the block is the caller's responsibility.
+  ============================================================================ }
+
+function InStmtStopSet(const Low, StopSet: string): Boolean;
+begin
+  Result := Pos(' ' + Low + ' ', ' ' + StopSet + ' ') > 0;
+end;
+
 procedure ParseCompoundBlock(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
-var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext); forward;
+
+procedure ParseStatement(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext); forward;
+
+procedure ParseStatementSequence(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext;
+  const StopSet: string); forward;
+
+procedure ParseSimpleStatement(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
 var
-Count, BeginLine, BeginCol, SubBlk, HdrStart, HdrEnd, StmtStart, Depth: Integer;
-Low, HdrLabel: string;
+  Count, StmtStart, Depth: Integer;
 begin
-Count := Length(Toks);
-if (Idx >= Count) or (Toks[Idx].Lower <> 'begin') then
-Exit;
-
-BeginLine := Toks[Idx].Line;
-BeginCol := Toks[Idx].Col;
-Inc(Idx); { skip 'begin' }
-
-while Idx < Count do
-begin
-if Toks[Idx].Kind = tkLexError then
-begin
-AddDiagnostic(FileIdx, Toks[Idx].Line, Toks[Idx].Col, EXIT_BIT_SYNTAX, Toks[Idx].Text);
-Inc(Idx);
-Continue;
-end;
-if Toks[Idx].Kind = tkDirective then
-begin
-HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
-Inc(Idx);
-Continue;
-end;
-
-Low := Toks[Idx].Lower;
-
-if Low = 'end' then
-begin
-  SetLocation(LastGoodStmt, 'end', FileIdx, Toks[Idx].Line, Toks[Idx].Col);
-  CloseLogicBlock(ParentBlockIdx, FileIdx, Toks[Idx].Line);
-  Inc(Idx);
-  if (Idx < Count) and (Toks[Idx].Text = ';') then
+  Count := Length(Toks);
+  StmtStart := Idx;
+  Depth := 0;
+  while Idx < Count do
+  begin
+    if Toks[Idx].Kind = tkDirective then
+    if SkipDirectiveIfNeeded(Toks, Idx, FileIdx, Ctx) then Continue;
+    if (Toks[Idx].Text = '(') or (Toks[Idx].Text = '[') then Inc(Depth)
+    else if (Toks[Idx].Text = ')') or (Toks[Idx].Text = ']') then Dec(Depth)
+    else if (Depth = 0) and
+            ((Toks[Idx].Text = ';') or (Toks[Idx].Lower = 'end') or
+             (Toks[Idx].Lower = 'else') or (Toks[Idx].Lower = 'until') or
+             (Toks[Idx].Lower = 'except') or (Toks[Idx].Lower = 'finally') or
+             (Toks[Idx].Lower = 'begin')) then
+      Break;
     Inc(Idx);
-  Exit;
+  end;
+  if StmtStart <= Idx - 1 then
+    AnalyzeStmtTokens(RtnIdx, FileIdx, Toks, StmtStart, Idx - 1);
+  if (Idx < Count) and (Toks[Idx].Text = ';') then
+  begin
+    SetLocation(LastGoodStmt, 'statement', FileIdx, Toks[Idx].Line, Toks[Idx].Col);
+    Inc(Idx);
+  end
+  else if Idx = StmtStart then
+    Inc(Idx);
 end;
 
-if Toks[Idx].Text = ';' then
-begin
-  SetLocation(LastGoodStmt, 'statement', FileIdx, Toks[Idx].Line, Toks[Idx].Col);
-  Inc(Idx);
-  Continue;
-end;
-
-{ Nested begin..end }
-if Low = 'begin' then
+procedure ParseBeginStatement(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
+var
+  SubBlk: Integer;
 begin
   SubBlk := AddLogicBlock(bkBegin, 'begin..end', RtnIdx, ParentBlockIdx,
     FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line);
   ParseCompoundBlock(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx);
-  Continue;
 end;
 
-{ if <cond> then ... [else ...] }
-if Low = 'if' then
+procedure ParseIfStatement(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
+var
+  Count, SubBlk, HdrStart, HdrEnd, Depth: Integer;
+  HdrLabel: string;
 begin
+  Count := Length(Toks);
   HdrStart := Idx;
   Inc(Idx);
   Depth := 0;
   while Idx < Count do
   begin
-    if (Toks[Idx].Text = '(') or (Toks[Idx].Text = '[') then
-      Inc(Depth)
-    else if (Toks[Idx].Text = ')') or (Toks[Idx].Text = ']') then
-      Dec(Depth)
-    else if (Depth = 0) and (Toks[Idx].Lower = 'then') then
-      Break;
+    if (Toks[Idx].Text = '(') or (Toks[Idx].Text = '[') then Inc(Depth)
+    else if (Toks[Idx].Text = ')') or (Toks[Idx].Text = ']') then Dec(Depth)
+    else if (Depth = 0) and (Toks[Idx].Lower = 'then') then Break;
     Inc(Idx);
   end;
   HdrEnd := Idx - 1;
@@ -3500,67 +4328,46 @@ begin
 
   SubBlk := AddLogicBlock(bkIf, HdrLabel, RtnIdx, ParentBlockIdx,
     FileIdx, Toks[HdrStart].Line, FileIdx, Toks[HdrStart].Line);
-  if (Idx < Count) and (Toks[Idx].Lower = 'then') then
-    Inc(Idx);
+  if (Idx < Count) and (Toks[Idx].Lower = 'then') then Inc(Idx);
+  if Idx < Count then
+  begin
+    if Toks[Idx].Lower = 'begin' then
+      ParseCompoundBlock(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx)
+    else
+    begin
 
-  if (Idx < Count) and (Toks[Idx].Lower = 'begin') then
-  begin
-    ParseCompoundBlock(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx);
-  end
-  else
-  begin
-    StmtStart := Idx;
-    Depth := 0;
-    while Idx < Count do
-    begin
-      if Toks[Idx].Kind = tkDirective then
-      begin
-        HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
-        Inc(Idx);
-        Continue;
-      end;
-      if (Toks[Idx].Text = '(') or (Toks[Idx].Text = '[') then
-        Inc(Depth)
-      else if (Toks[Idx].Text = ')') or (Toks[Idx].Text = ']') then
-        Dec(Depth)
-      else if (Depth = 0) and ((Toks[Idx].Text = ';') or (Toks[Idx].Lower = 'else') or (Toks[Idx].Lower = 'end')) then
-        Break;
-      Inc(Idx);
-    end;
-    if StmtStart <= Idx - 1 then
-    begin
-      AnalyzeStmtTokens(RtnIdx, FileIdx, Toks, StmtStart, Idx - 1);
+      ParseStatement(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx);
       CloseLogicBlock(SubBlk, FileIdx, Toks[Idx - 1].Line);
     end;
-    if (Idx < Count) and (Toks[Idx].Text = ';') then
-      Inc(Idx);
   end;
-
   if (Idx < Count) and (Toks[Idx].Lower = 'else') then
   begin
     SubBlk := AddLogicBlock(bkElse, 'else', RtnIdx, ParentBlockIdx,
       FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line);
     Inc(Idx);
-    if (Idx < Count) and (Toks[Idx].Lower = 'begin') then
-      ParseCompoundBlock(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx);
+begin
+ParseStatement(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx);
+CloseLogicBlock(SubBlk, FileIdx, Toks[Idx - 1].Line);
+end;
   end;
-  Continue;
 end;
 
-{ for / while / with <hdr> do ... }
-if (Low = 'for') or (Low = 'while') or (Low = 'with') then
+procedure ParseLoopStatement(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
+var
+  Count, SubBlk, HdrStart, HdrEnd, Depth: Integer;
+  HdrLabel, Low: string;
 begin
+  Count := Length(Toks);
+  Low := Toks[Idx].Lower;
   HdrStart := Idx;
   Inc(Idx);
   Depth := 0;
   while Idx < Count do
   begin
-    if (Toks[Idx].Text = '(') or (Toks[Idx].Text = '[') then
-      Inc(Depth)
-    else if (Toks[Idx].Text = ')') or (Toks[Idx].Text = ']') then
-      Dec(Depth)
-    else if (Depth = 0) and (Toks[Idx].Lower = 'do') then
-      Break;
+    if (Toks[Idx].Text = '(') or (Toks[Idx].Text = '[') then Inc(Depth)
+    else if (Toks[Idx].Text = ')') or (Toks[Idx].Text = ']') then Dec(Depth)
+    else if (Depth = 0) and (Toks[Idx].Lower = 'do') then Break;
     Inc(Idx);
   end;
   HdrEnd := Idx - 1;
@@ -3582,44 +4389,24 @@ begin
     SubBlk := AddLogicBlock(bkWith, HdrLabel, RtnIdx, ParentBlockIdx,
       FileIdx, Toks[HdrStart].Line, FileIdx, Toks[HdrStart].Line);
 
-  if (Idx < Count) and (Toks[Idx].Lower = 'do') then
-    Inc(Idx);
-  if (Idx < Count) and (Toks[Idx].Lower = 'begin') then
-    ParseCompoundBlock(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx);
-  Continue;
+  if (Idx < Count) and (Toks[Idx].Lower = 'do') then Inc(Idx);
+  if Idx < Count then
+  begin
+    ParseStatement(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx);
+    CloseLogicBlock(SubBlk, FileIdx, Toks[Idx - 1].Line);
+  end;
 end;
 
-{ repeat ... until <cond>; }
-if Low = 'repeat' then
+procedure ParseRepeatStatement(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
+var
+  Count, SubBlk, HdrStart: Integer;
 begin
+  Count := Length(Toks);
   SubBlk := AddLogicBlock(bkRepeat, 'repeat..until', RtnIdx, ParentBlockIdx,
     FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line);
   Inc(Idx);
-  while (Idx < Count) and (Toks[Idx].Lower <> 'until') do
-  begin
-    if Toks[Idx].Kind = tkDirective then
-    begin
-      HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
-      Inc(Idx);
-      Continue;
-    end;
-    if Toks[Idx].Lower = 'begin' then
-    begin
-      HdrStart := AddLogicBlock(bkBegin, 'begin..end', RtnIdx, SubBlk,
-        FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line);
-      ParseCompoundBlock(RtnIdx, FileIdx, Toks, Idx, HdrStart, Ctx);
-      Continue;
-    end;
-    StmtStart := Idx;
-    while (Idx < Count) and (Toks[Idx].Text <> ';') and (Toks[Idx].Lower <> 'until') do
-      Inc(Idx);
-    if StmtStart <= Idx - 1 then
-      AnalyzeStmtTokens(RtnIdx, FileIdx, Toks, StmtStart, Idx - 1);
-    if (Idx < Count) and (Toks[Idx].Text = ';') then
-      Inc(Idx)
-    else if Idx = StmtStart then
-      Inc(Idx);
-  end;
+  ParseStatementSequence(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx, 'until');
   if (Idx < Count) and (Toks[Idx].Lower = 'until') then
   begin
     HdrStart := Idx + 1;
@@ -3628,97 +4415,55 @@ begin
     if HdrStart <= Idx - 1 then
       AnalyzeStmtTokens(RtnIdx, FileIdx, Toks, HdrStart, Idx - 1);
     if Idx < Count then
-      CloseLogicBlock(SubBlk, FileIdx, Toks[Idx].Line)
+      CloseLogicBlock(SubBlk, FileIdx, MaxIntVal(1, Toks[Idx - 1].Line))
     else
       CloseLogicBlock(SubBlk, FileIdx, Length(State.Files[FileIdx].Lines));
-    if (Idx < Count) and (Toks[Idx].Text = ';') then
-      Inc(Idx);
+    if (Idx < Count) and (Toks[Idx].Text = ';') then Inc(Idx);
   end;
-  Continue;
 end;
 
-{ try ... except/finally ... end; }
-if Low = 'try' then
+procedure ParseTryStatement(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
+var
+  Count, SubBlk, HdrStart: Integer;
 begin
+  Count := Length(Toks);
   SubBlk := AddLogicBlock(bkTry, 'try..end', RtnIdx, ParentBlockIdx,
     FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line);
   Inc(Idx);
-  while (Idx < Count) and (Toks[Idx].Lower <> 'end') do
+  ParseStatementSequence(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx, 'except finally');
+  while (Idx < Count) and
+        ((Toks[Idx].Lower = 'except') or (Toks[Idx].Lower = 'finally')) do
   begin
-    if Toks[Idx].Kind = tkDirective then
-    begin
-      HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
-      Inc(Idx);
-      Continue;
-    end;
-    if (Toks[Idx].Lower = 'except') or (Toks[Idx].Lower = 'finally') then
-    begin
-      if Toks[Idx].Lower = 'except' then
-        HdrStart := AddLogicBlock(bkExcept, 'except', RtnIdx, SubBlk,
-          FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line)
-      else
-        HdrStart := AddLogicBlock(bkFinally, 'finally', RtnIdx, SubBlk,
-          FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line);
-      Inc(Idx);
-      while (Idx < Count) and (Toks[Idx].Lower <> 'end') do
-      begin
-        if Toks[Idx].Lower = 'begin' then
-        begin
-          StmtStart := AddLogicBlock(bkBegin, 'begin..end', RtnIdx, HdrStart,
-            FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line);
-          ParseCompoundBlock(RtnIdx, FileIdx, Toks, Idx, StmtStart, Ctx);
-          Continue;
-        end;
-        StmtStart := Idx;
-        while (Idx < Count) and (Toks[Idx].Text <> ';') and (Toks[Idx].Lower <> 'end') do
-          Inc(Idx);
-        if StmtStart <= Idx - 1 then
-          AnalyzeStmtTokens(RtnIdx, FileIdx, Toks, StmtStart, Idx - 1);
-        if (Idx < Count) and (Toks[Idx].Text = ';') then
-          Inc(Idx)
-        else if Idx = StmtStart then
-          Inc(Idx);
-      end;
-      if Idx < Count then
-        CloseLogicBlock(HdrStart, FileIdx, Toks[Idx].Line);
-      Continue;
-    end;
-    if Toks[Idx].Lower = 'begin' then
-    begin
-      StmtStart := AddLogicBlock(bkBegin, 'begin..end', RtnIdx, SubBlk,
+    if Toks[Idx].Lower = 'except' then
+      HdrStart := AddLogicBlock(bkExcept, 'except', RtnIdx, SubBlk,
+        FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line)
+    else
+      HdrStart := AddLogicBlock(bkFinally, 'finally', RtnIdx, SubBlk,
         FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line);
-      ParseCompoundBlock(RtnIdx, FileIdx, Toks, Idx, StmtStart, Ctx);
-      Continue;
-    end;
-    StmtStart := Idx;
-    while (Idx < Count) and (Toks[Idx].Text <> ';') and
-          (Toks[Idx].Lower <> 'except') and (Toks[Idx].Lower <> 'finally') and
-          (Toks[Idx].Lower <> 'end') do
-      Inc(Idx);
-    if StmtStart <= Idx - 1 then
-      AnalyzeStmtTokens(RtnIdx, FileIdx, Toks, StmtStart, Idx - 1);
-    if (Idx < Count) and (Toks[Idx].Text = ';') then
-      Inc(Idx)
-    else if Idx = StmtStart then
-      Inc(Idx);
+    Inc(Idx);
+    ParseStatementSequence(RtnIdx, FileIdx, Toks, Idx, HdrStart, Ctx, 'end');
+    if Idx < Count then
+      CloseLogicBlock(HdrStart, FileIdx, MaxIntVal(Toks[Idx-1].Line, Toks[Idx].Line - 1));
   end;
   if (Idx < Count) and (Toks[Idx].Lower = 'end') then
   begin
     CloseLogicBlock(SubBlk, FileIdx, Toks[Idx].Line);
     Inc(Idx);
-    if (Idx < Count) and (Toks[Idx].Text = ';') then
-      Inc(Idx);
+    if (Idx < Count) and (Toks[Idx].Text = ';') then Inc(Idx);
   end;
-  Continue;
 end;
 
-{ case <expr> of ... end; }
-if Low = 'case' then
+procedure ParseCaseStatement(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
+var
+  Count, SubBlk, HdrStart: Integer;
+  HdrLabel: string;
 begin
+  Count := Length(Toks);
   HdrStart := Idx;
   Inc(Idx);
-  while (Idx < Count) and (Toks[Idx].Lower <> 'of') do
-    Inc(Idx);
+  while (Idx < Count) and (Toks[Idx].Lower <> 'of') do Inc(Idx);
   if HdrStart + 1 <= Idx - 1 then
   begin
     HdrLabel := 'case ' + FormatExprSlice(Toks, HdrStart + 1, Idx - 1, -1, False);
@@ -3728,101 +4473,132 @@ begin
     HdrLabel := 'case';
   SubBlk := AddLogicBlock(bkCase, HdrLabel, RtnIdx, ParentBlockIdx,
     FileIdx, Toks[HdrStart].Line, FileIdx, Toks[HdrStart].Line);
-  if (Idx < Count) and (Toks[Idx].Lower = 'of') then
-    Inc(Idx);
-  while (Idx < Count) and (Toks[Idx].Lower <> 'end') do
-  begin
-    if Toks[Idx].Lower = 'begin' then
-    begin
-      StmtStart := AddLogicBlock(bkBegin, 'begin..end', RtnIdx, SubBlk,
-        FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line);
-      ParseCompoundBlock(RtnIdx, FileIdx, Toks, Idx, StmtStart, Ctx);
-      Continue;
-    end;
-    StmtStart := Idx;
-    while (Idx < Count) and (Toks[Idx].Text <> ';') and (Toks[Idx].Lower <> 'end') do
-    begin
-      if Toks[Idx].Kind = tkDirective then
-      begin
-        HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
-        Inc(Idx);
-        Continue;
-      end;
-      Inc(Idx);
-    end;
-    if StmtStart <= Idx - 1 then
-      AnalyzeStmtTokens(RtnIdx, FileIdx, Toks, StmtStart, Idx - 1);
-    if (Idx < Count) and (Toks[Idx].Text = ';') then
-      Inc(Idx)
-    else if Idx = StmtStart then
-      Inc(Idx);
-  end;
+  if (Idx < Count) and (Toks[Idx].Lower = 'of') then Inc(Idx);
+  ParseStatementSequence(RtnIdx, FileIdx, Toks, Idx, SubBlk, Ctx, 'end');
   if (Idx < Count) and (Toks[Idx].Lower = 'end') then
   begin
     CloseLogicBlock(SubBlk, FileIdx, Toks[Idx].Line);
     Inc(Idx);
-    if (Idx < Count) and (Toks[Idx].Text = ';') then
-      Inc(Idx);
+    if (Idx < Count) and (Toks[Idx].Text = ';') then Inc(Idx);
   end;
-  Continue;
 end;
 
-{ asm ... end; }
-if Low = 'asm' then
+procedure ParseAsmStatement(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
+var
+  Count, SubBlk: Integer;
 begin
+  Count := Length(Toks);
   SubBlk := AddLogicBlock(bkAsm, 'asm..end', RtnIdx, ParentBlockIdx,
     FileIdx, Toks[Idx].Line, FileIdx, Toks[Idx].Line);
   Inc(Idx);
-  while (Idx < Count) and (Toks[Idx].Lower <> 'end') do
-    Inc(Idx);
+  while (Idx < Count) and (Toks[Idx].Lower <> 'end') do Inc(Idx);
   if (Idx < Count) and (Toks[Idx].Lower = 'end') then
   begin
     CloseLogicBlock(SubBlk, FileIdx, Toks[Idx].Line);
     Inc(Idx);
-    if (Idx < Count) and (Toks[Idx].Text = ';') then
-      Inc(Idx);
+    if (Idx < Count) and (Toks[Idx].Text = ';') then Inc(Idx);
   end;
-  Continue;
 end;
 
-{ Simple statement up to ';', 'end', or 'else' }
-StmtStart := Idx;
-Depth := 0;
-while Idx < Count do
+procedure ParseStatement(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
+var
+  Low: string;
+  Count, Depth: Integer;
 begin
-  if Toks[Idx].Kind = tkDirective then
+  Low := Toks[Idx].Lower;
+  if Low = 'begin' then
+    ParseBeginStatement(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx)
+  else if Low = 'if' then
+    ParseIfStatement(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx)
+  else if (Low = 'for') or (Low = 'while') or (Low = 'with') then
+    ParseLoopStatement(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx)
+  else if Low = 'repeat' then
+    ParseRepeatStatement(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx)
+  else if Low = 'try' then
+    ParseTryStatement(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx)
+  else if Low = 'case' then
+    ParseCaseStatement(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx)
+  else if Low = 'asm' then
+    ParseAsmStatement(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx)
+  else if Low = 'on' then
   begin
-    HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
+    { Exception handler: on E: SomeException do <statement>. Consume the
+      header up to 'do' so an inline begin..end body is parsed as a compound
+      statement instead of being mistaken for the enclosing end. }
+    Count := Length(Toks);
     Inc(Idx);
-    Continue;
-  end;
-  if (Toks[Idx].Text = '(') or (Toks[Idx].Text = '[') then
-    Inc(Depth)
-  else if (Toks[Idx].Text = ')') or (Toks[Idx].Text = ']') then
-    Dec(Depth)
-  else if (Depth = 0) and
-          ((Toks[Idx].Text = ';') or (Toks[Idx].Lower = 'end') or
-           (Toks[Idx].Lower = 'else') or (Toks[Idx].Lower = 'until')) then
-    Break;
-  Inc(Idx);
+    Depth := 0;
+    while Idx < Count do
+    begin
+      if (Toks[Idx].Text = '(') or (Toks[Idx].Text = '[') then Inc(Depth)
+      else if (Toks[Idx].Text = ')') or (Toks[Idx].Text = ']') then Dec(Depth)
+      else if (Depth = 0) and (Toks[Idx].Lower = 'do') then Break;
+      Inc(Idx);
+    end;
+    if Idx < Count then Inc(Idx);
+    if Idx < Count then
+      ParseStatement(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx);
+  end
+  else
+    ParseSimpleStatement(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx);
 end;
-if StmtStart <= Idx - 1 then
-  AnalyzeStmtTokens(RtnIdx, FileIdx, Toks, StmtStart, Idx - 1);
-if (Idx < Count) and (Toks[Idx].Text = ';') then
+
+procedure ParseStatementSequence(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext;
+  const StopSet: string);
+var
+  Count: Integer;
+  Low: string;
 begin
-  SetLocation(LastGoodStmt, 'statement', FileIdx, Toks[Idx].Line, Toks[Idx].Col);
-  Inc(Idx);
-end
-else if Idx = StmtStart then
-  Inc(Idx);
-
-
+  Count := Length(Toks);
+  while Idx < Count do
+  begin
+    if Toks[Idx].Kind = tkLexError then
+    begin
+      AddDiagnostic(FileIdx, Toks[Idx].Line, Toks[Idx].Col,
+        EXIT_BIT_SYNTAX, Toks[Idx].Text);
+      Inc(Idx);
+      Continue;
+    end;
+    if Toks[Idx].Kind = tkDirective then
+    if SkipDirectiveIfNeeded(Toks, Idx, FileIdx, Ctx) then Continue;
+    Low := Toks[Idx].Lower;
+    if InStmtStopSet(Low, StopSet) then Exit;
+    if Toks[Idx].Text = ';' then
+    begin
+      SetLocation(LastGoodStmt, 'statement', FileIdx, Toks[Idx].Line, Toks[Idx].Col);
+      Inc(Idx);
+      Continue;
+    end;
+    ParseStatement(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx);
+  end;
 end;
 
-AddDiagnostic(FileIdx, MaxIntVal(1, Length(State.Files[FileIdx].Lines)), 1,
-EXIT_BIT_STRUCTURAL,
-'Unclosed "begin" opened at "' + FileDisplay(FileIdx) + '": Line ' +
-IntToStr(BeginLine) + ', Col ' + IntToStr(BeginCol) + ' before EOF');
+procedure ParseCompoundBlock(RtnIdx, FileIdx: Integer; const Toks: TRawTokenArray;
+  var Idx: Integer; ParentBlockIdx: Integer; var Ctx: TParseContext);
+var
+  Count, BeginLine, BeginCol: Integer;
+begin
+  Count := Length(Toks);
+  if (Idx >= Count) or (Toks[Idx].Lower <> 'begin') then Exit;
+  BeginLine := Toks[Idx].Line;
+  BeginCol := Toks[Idx].Col;
+  Inc(Idx);
+  ParseStatementSequence(RtnIdx, FileIdx, Toks, Idx, ParentBlockIdx, Ctx, 'end');
+  if (Idx < Count) and (Toks[Idx].Lower = 'end') then
+  begin
+    SetLocation(LastGoodStmt, 'end', FileIdx, Toks[Idx].Line, Toks[Idx].Col);
+    CloseLogicBlock(ParentBlockIdx, FileIdx, Toks[Idx].Line);
+    Inc(Idx);
+    if (Idx < Count) and (Toks[Idx].Text = ';') then Inc(Idx);
+  end
+  else
+    AddDiagnostic(FileIdx, MaxIntVal(1, Length(State.Files[FileIdx].Lines)), 1,
+      EXIT_BIT_STRUCTURAL,
+      'Unclosed "begin" opened at "' + FileDisplay(FileIdx) + '": Line ' +
+      IntToStr(BeginLine) + ', Col ' + IntToStr(BeginCol) + ' before EOF');
 end;
 
 procedure ParseRoutineImplementation(FileIdx: Integer; var Idx: Integer;
@@ -3832,7 +4608,7 @@ Toks: TRawTokenArray;
 Count, StartLn, StartCol, RtnIdx, RootBlkIdx, PrevRtn, PrevBlk: Integer;
 RKind, RName, RRet, RSig: string;
 RParams: TUsageItemArray;
-IsExt, IsFwd: Boolean;
+IsExt, IsFwd, IsAbstract: Boolean;
 Rtn: TRoutineInfo;
 begin
 Toks := State.Files[FileIdx].Tokens;
@@ -3841,17 +4617,17 @@ StartLn := Toks[Idx].Line;
 StartCol := Toks[Idx].Col;
 
 ParseRoutineHeadAndDirectives(Toks, Idx, FileIdx, RKind, RName, RRet, RSig,
-RParams, IsExt, IsFwd);
+RParams, IsExt, IsFwd, IsAbstract);
 
 if Ctx.InInterface or IsExt or IsFwd then
 begin
 RecordForwardDecl(RName, RKind, RSig, FileIdx, StartLn,
-(Ctx.InInterface or IsFwd) and (not IsExt));
+(Ctx.InInterface or IsFwd) and (not (IsExt or IsAbstract)));
 Exit;
 end;
 
 SetLocation(LastGoodBlock, RKind + ' ' + RName, FileIdx, StartLn, StartCol);
-LinkForwardImplementation(RName, FileIdx, StartLn);
+  LinkForwardImplementation(RName, RSig, FileIdx, StartLn);
 
 RtnIdx := Length(State.Routines);
 Rtn.Name := RName;
@@ -3884,11 +4660,7 @@ Ctx.ActiveBlockIdx := RootBlkIdx;
 while Idx < Count do
 begin
 if Toks[Idx].Kind = tkDirective then
-begin
-HandleCompilerDirective(FileIdx, Toks[Idx], Ctx);
-Inc(Idx);
-Continue;
-end;
+if SkipDirectiveIfNeeded(Toks, Idx, FileIdx, Ctx) then Continue;
 if Toks[Idx].Lower = 'type' then
 begin
 ParseTypeSection(Toks, Idx, FileIdx, Ctx);
@@ -3936,11 +4708,27 @@ PreambleDone: Boolean;
 
 { Emit a HEAD container for lines before the first modeled top-level construct. }
 procedure EnsurePreamble(UpToLine: Integer);
+var
+  ParentBlk: Integer;
 begin
   if PreambleDone then Exit;
   if UpToLine > 1 then
-    AddLogicBlock(bkUnitSection, 'unit/program preamble', -1, -1, FileIdx,
-      1, FileIdx, UpToLine - 1);
+    if (FileIdx >= 0) and (FileIdx < Length(State.Files)) and
+       (State.Files[FileIdx].IncludedFromFile >= 0) then
+    begin
+      { Include files are not independent units: own the preamble by the
+        routine that contains the {$I} so GS paths and --in scoping stay
+        inside that routine. }
+      ParentBlk := Ctx.ActiveBlockIdx;
+      if (Ctx.ActiveRoutineIdx >= 0) and
+         (Ctx.ActiveRoutineIdx < Length(State.Routines)) then
+        ParentBlk := State.Routines[Ctx.ActiveRoutineIdx].RootBlockIdx;
+      AddLogicBlock(bkUnitSection, 'include source', Ctx.ActiveRoutineIdx,
+        ParentBlk, FileIdx, 1, FileIdx, UpToLine - 1);
+    end
+    else
+      AddLogicBlock(bkUnitSection, 'unit/program preamble', -1, -1, FileIdx,
+        1, FileIdx, UpToLine - 1);
   PreambleDone := True;
 end;
 
@@ -4187,55 +4975,89 @@ end;
 
 function RunPascalTokenSearch(const APattern: string): TSearchHitArray;
 var
-PatNorm, FToks: TRawTokenArray;
-PCount, FIdx, MPos, K, EndIdx: Integer;
-Matched: Boolean;
-Hit: TSearchHit;
+  PatNorm, FToks: TRawTokenArray;
+  AltStart, AltLen: TIntArray;
+  PCount, FIdx, MPos, K, A, AStart, AltCount, MatchEnd: Integer;
+  Matched: Boolean;
+  Hit: TSearchHit;
 begin
-Result := nil;
-if Trim(APattern) = '' then
-Exit;
+  Result := nil;
+  if Trim(APattern) = '' then
+    Exit;
 
-PatNorm := ExtractSearchableTokens(LexPascalSource(APattern));
-PCount := Length(PatNorm);
-if PCount = 0 then
-Exit;
+  PatNorm := ExtractSearchableTokens(LexPascalSource(APattern));
+  PCount := Length(PatNorm);
+  if PCount = 0 then
+    Exit;
 
-for FIdx := 0 to High(State.Files) do
-begin
-FToks := ExtractSearchableTokens(State.Files[FIdx].Tokens);
-if Length(FToks) < PCount then
-Continue;
-
-MPos := 0;
-while MPos <= Length(FToks) - PCount do
-begin
-  Matched := True;
+  { A '|' token separates alternatives, so grep-style patterns such as
+    'NNBitMix|NNLog|NNLearn' find any of the named tokens. }
+  SetLength(AltStart, PCount + 1);
+  SetLength(AltLen, PCount + 1);
+  AltCount := 0;
+  AStart := 0;
   for K := 0 to PCount - 1 do
-    if not TokenMatchesPattern(FToks[MPos + K], PatNorm[K]) then
+  begin
+    if (PatNorm[K].Kind = tkSymbol) and (PatNorm[K].Text = '|') then
+    begin
+      if AStart < K then
+      begin
+        AltStart[AltCount] := AStart;
+        AltLen[AltCount] := K - AStart;
+        Inc(AltCount);
+      end;
+      AStart := K + 1;
+    end;
+  end;
+  if AStart < PCount then
+  begin
+    AltStart[AltCount] := AStart;
+    AltLen[AltCount] := PCount - AStart;
+    Inc(AltCount);
+  end;
+  if AltCount = 0 then
+    Exit;
+
+  for FIdx := 0 to High(State.Files) do
+  begin
+    FToks := ExtractSearchableTokens(State.Files[FIdx].Tokens);
+    MPos := 0;
+    while MPos < Length(FToks) do
     begin
       Matched := False;
-      Break;
+      MatchEnd := -1;
+      for A := 0 to AltCount - 1 do
+      begin
+        if MPos + AltLen[A] > Length(FToks) then
+          Continue;
+        Matched := True;
+        for K := 0 to AltLen[A] - 1 do
+          if not TokenMatchesPattern(FToks[MPos + K], PatNorm[AltStart[A] + K]) then
+          begin
+            Matched := False;
+            Break;
+          end;
+        if Matched then
+        begin
+          MatchEnd := MPos + AltLen[A] - 1;
+          Break;
+        end;
+      end;
+      if Matched then
+      begin
+        Hit.FileIdx := FIdx;
+        Hit.StartLine := FToks[MPos].Line;
+        Hit.EndLine := FToks[MatchEnd].Line;
+        Hit.Col := FToks[MPos].Col;
+        Hit.Snippet := GetLineSnippet(FIdx, FToks[MPos].Line);
+        SetLength(Result, Length(Result) + 1);
+        Result[High(Result)] := Hit;
+        MPos := MatchEnd + 1;
+      end
+      else
+        Inc(MPos);
     end;
-
-  if Matched then
-  begin
-    EndIdx := MPos + PCount - 1;
-    Hit.FileIdx := FIdx;
-    Hit.StartLine := FToks[MPos].Line;
-    Hit.EndLine := FToks[EndIdx].Line;
-    Hit.Col := FToks[MPos].Col;
-    Hit.Snippet := GetLineSnippet(FIdx, FToks[MPos].Line);
-    SetLength(Result, Length(Result) + 1);
-    Result[High(Result)] := Hit;
-    MPos := EndIdx + 1;
-  end
-  else
-    Inc(MPos);
-end;
-
-
-end;
+  end;
 end;
 
 function FindCallersOf(const ASymbol: string): TCallerHitArray;
@@ -4279,6 +5101,7 @@ end;
       SetLength(Result, Length(Result) + 1);
       Result[High(Result)] := Hit;
     end;
+end;
   end;
 end;
   { Calls from top-level entry blocks (program main begin..end., initialization)
@@ -4306,14 +5129,12 @@ end;
           Result[High(Result)] := Hit;
         end;
     end;
-
-end;
 end;
 function RoutineSimpleName(const AName: string): string;
 var P: Integer;
 begin
   Result := AName;
-  P := LastDelimiter('.', Result);
+  P := LastSepPos(Result, '.', 1);
   if P > 0 then
     Result := Copy(Result, P + 1, MaxInt);
 end;
@@ -4574,14 +5395,11 @@ Parts := nil;
 P := 1;
 while P <= Length(Q) do
 begin
-NextColon := 0;
-for I := P to Length(Q) do
-if (Q[I] = ':') and ((I = Length(Q)) or (Q[I + 1] <> '=')) and
-((I = 1) or (Q[I - 1] <> ':')) then
-begin
-NextColon := I;
-Break;
-end;
+  NextColon := NextSepPos(Q, ':', P);
+  while (NextColon > 0) and
+        (((NextColon < Length(Q)) and (Q[NextColon + 1] = '=')) or
+         ((NextColon > 1) and (Q[NextColon - 1] = ':'))) do
+    NextColon := NextSepPos(Q, ':', NextColon + 1);
 
 if NextColon = 0 then
 begin
@@ -4882,37 +5700,59 @@ OutFileIdx := 0;
 OutStart := 1;
 OutEnd := 1;
 
-ColonPos := LastDelimiter(':', Spec);
+ColonPos := LastSepPos(Spec, ':', 1);
+{ A Windows drive letter colon (F:) is part of the path, not the file/range
+  separator. Only treat a colon as the separator if it is not at position 2
+  following a single letter. }
+if (ColonPos = 2) and (Length(Spec) >= 2) and
+   (((Spec[1] >= 'A') and (Spec[1] <= 'Z')) or
+    ((Spec[1] >= 'a') and (Spec[1] <= 'z'))) then
+begin
+  ColonPos := LastSepPos(Spec, ':', 3);
+end;
 if ColonPos > 0 then
 begin
-FilePart := Copy(Spec, 1, ColonPos - 1);
-RangePart := Copy(Spec, ColonPos + 1, MaxInt);
-OutFileIdx := -1;
-for I := 0 to High(State.Files) do
-begin
-BaseName := ExtractFileName(State.Files[I].DisplayName);
-if SameFilePath(State.Files[I].DisplayName, FilePart) or SameFilePath(BaseName, FilePart) then
-begin
-OutFileIdx := I;
-Break;
-end;
-end;
-if OutFileIdx < 0 then
-begin
-ErrMsg := 'File not in audited set: ' + FilePart;
-Exit;
-end;
+  FilePart := Copy(Spec, 1, ColonPos - 1);
+  RangePart := Copy(Spec, ColonPos + 1, MaxInt);
+  OutFileIdx := -1;
+  for I := 0 to High(State.Files) do
+  begin
+    BaseName := ExtractFileName(State.Files[I].DisplayName);
+    if SameFilePath(State.Files[I].DisplayName, FilePart) or SameFilePath(BaseName, FilePart) then
+    begin
+      OutFileIdx := I;
+      Break;
+    end;
+  end;
+  if OutFileIdx < 0 then
+  begin
+    ErrMsg := 'File not in audited set: ' + FilePart;
+    Exit;
+  end;
 end
 else
 begin
-RangePart := Spec;
-if Length(State.Files) = 0 then
-begin
-ErrMsg := 'No files parsed';
-Exit;
-end;
+  { Bare file path with no range: match the whole spec as a file }
+  FilePart := Spec;
+  RangePart := '';
+  OutFileIdx := -1;
+  for I := 0 to High(State.Files) do
+  begin
+    BaseName := ExtractFileName(State.Files[I].DisplayName);
+    if SameFilePath(State.Files[I].DisplayName, FilePart) or SameFilePath(BaseName, FilePart) then
+    begin
+      OutFileIdx := I;
+      Break;
+    end;
+  end;
+  if OutFileIdx < 0 then
+  begin
+    ErrMsg := 'File not in audited set: ' + FilePart;
+    Exit;
+  end;
 end;
 
+  if RangePart = '' then begin OutStart := 1; OutEnd := MaxInt; Result := True; Exit; end;
 DotsPos := Pos('..', RangePart);
 DashPos := Pos('-', RangePart);
 if DotsPos > 0 then
@@ -4989,30 +5829,13 @@ end;
 end;
 
 function LogicBlockTypeTag(Kind: TLogicBlockKind): string;
+const
+  Tags: array[TLogicBlockKind] of string = (
+    'ROUT', 'TDEF', 'BODY', 'COND', 'COND', 'LOOP', 'LOOP', 'LOOP',
+    'CASE', 'EXCP', 'EXCP', 'EXCP', 'WITH', 'ASM_', 'HEAD', 'DECL',
+    'FWRD', 'INIT', 'GAP_');
 begin
-  case Kind of
-    bkRoutine: Result := 'ROUT';
-    bkType: Result := 'TDEF';
-    bkBegin: Result := 'BODY';
-    bkIf: Result := 'COND';
-    bkElse: Result := 'COND';
-    bkFor: Result := 'LOOP';
-    bkWhile: Result := 'LOOP';
-    bkRepeat: Result := 'LOOP';
-    bkCase: Result := 'CASE';
-    bkTry: Result := 'EXCP';
-    bkExcept: Result := 'EXCP';
-    bkFinally: Result := 'EXCP';
-    bkWith: Result := 'WITH';
-    bkAsm: Result := 'ASM_';
-    bkUnitSection: Result := 'HEAD';
-    bkDeclSection: Result := 'DECL';
-    bkForwardDecl: Result := 'FWRD';
-    bkInitBlock: Result := 'INIT';
-    bkGap: Result := 'GAP_';
-  else
-    Result := 'BLCK';
-  end;
+  Result := Tags[Kind];
 end;
 
 procedure WalkLogicBlockTree(SL: TStringList; BlkIdx, LogicalDepth: Integer;
@@ -5197,7 +6020,7 @@ begin
   Result := Hits;
   if Trim(ScopeTarget) = '' then Exit;
   BM := FindScopedBlockMatch(ScopeTarget);
-  if not BM.Found then
+  if (not BM.Found) or (BM.BlockIdx < 0) or (BM.BlockIdx >= Length(State.LogicBlocks)) then
   begin
     SetLength(Result, 0);
     Exit;
@@ -5246,6 +6069,11 @@ begin
             (Ln <= State.LogicBlocks[Options.ScopeBlockIdx].EndLine);
 end;
 
+function InReportScope(const AName: string; FIdx, Ln: Integer): Boolean;
+begin
+  Result := StrContainsCI(AName, Options.FindPattern) and InFindScope(FIdx, Ln);
+end;
+
 function GetScopedSearchHits(const Pattern, Scope: string): TSearchHitArray;
 begin
   Result := RunPascalTokenSearch(Pattern);
@@ -5261,21 +6089,276 @@ begin
 end;
 
 
+procedure EmitJsonLogicTree(SL: TStringList);
+var
+  JsonOrder: TIntArray;
+  JI, JJ, JT, I: Integer;
+begin
+  SL.Add('  "logic_tree": [');
+  JsonOrder := nil;
+  for I := 0 to High(State.LogicBlocks) do
+  begin
+    SetLength(JsonOrder, Length(JsonOrder) + 1);
+    JsonOrder[High(JsonOrder)] := I;
+  end;
+  for JI := 1 to High(JsonOrder) do
+  begin
+    JT := JsonOrder[JI];
+    JJ := JI - 1;
+    while (JJ >= 0) and
+          ((State.LogicBlocks[JsonOrder[JJ]].FileIdx > State.LogicBlocks[JT].FileIdx) or
+           ((State.LogicBlocks[JsonOrder[JJ]].FileIdx = State.LogicBlocks[JT].FileIdx) and
+            (State.LogicBlocks[JsonOrder[JJ]].StartLine > State.LogicBlocks[JT].StartLine))) do
+    begin
+      JsonOrder[JJ + 1] := JsonOrder[JJ];
+      Dec(JJ);
+    end;
+    JsonOrder[JJ + 1] := JT;
+  end;
+  for JI := 0 to High(JsonOrder) do
+  begin
+    I := JsonOrder[JI];
+    SL.Add('    {"id": ' + IntToStr(State.LogicBlocks[I].Id) +
+      ', "type": "' + LogicBlockTypeTag(State.LogicBlocks[I].Kind) +
+      '", "label": "' + JsonEscape(State.LogicBlocks[I].LabelText) +
+      '", "parent_id": ' + IntToStr(State.LogicBlocks[I].ParentIdx + 1) +
+      ', "depth": ' + IntToStr(State.LogicBlocks[I].Depth) +
+      ', "file": "' + JsonEscape(FileDisplay(State.LogicBlocks[I].FileIdx)) +
+      '", "start_line": ' + IntToStr(State.LogicBlocks[I].StartLine) +
+      ', "end_line": ' + IntToStr(State.LogicBlocks[I].EndLine) + '}' +
+      JsonSep(JI = High(JsonOrder)));
+  end;
+  SL.Add('  ],');
+end;
+
+procedure EmitJsonRoutineSection(SL: TStringList);
+var
+  J, I, R, V, P, TotalVars, EmittedVars: Integer;
+begin
+  SL.Add('  "routines": [');
+  J := 0;
+  for R := 0 to High(State.Routines) do
+    if StrContainsCI(State.Routines[R].Name, Options.FindPattern) and InFindScope(State.Routines[R].FileIdx, State.Routines[R].StartLine) then
+      Inc(J);
+  I := 0;
+  for R := 0 to High(State.Routines) do
+  begin
+    if not (StrContainsCI(State.Routines[R].Name, Options.FindPattern) and InFindScope(State.Routines[R].FileIdx, State.Routines[R].StartLine)) then
+      Continue;
+    Inc(I);
+    SL.Add('    {');
+    SL.Add('      "name": "' + JsonEscape(State.Routines[R].Name) + '",');
+    SL.Add('      "kind": "' + JsonEscape(State.Routines[R].Kind) + '",');
+    SL.Add('      "return_type": "' + JsonEscape(State.Routines[R].ReturnType) + '",');
+    SL.Add('      "file": "' + JsonEscape(FileDisplay(State.Routines[R].FileIdx)) + '",');
+    SL.Add('      "start_line": ' + IntToStr(State.Routines[R].StartLine) + ',');
+    SL.Add('      "end_line": ' + IntToStr(State.Routines[R].EndLine) + ',');
+    EmitUsageListJson(SL, 'params', State.Routines[R].Params, '      ');
+    EmitUsageListJson(SL, 'locals', State.Routines[R].Locals, '      ');
+    EmitUsageListJson(SL, 'assigns', State.Routines[R].Assigns, '      ');
+    EmitUsageListJson(SL, 'calls', State.Routines[R].Calls, '      ');
+    TotalVars := 0;
+    for V := 0 to High(State.Routines[R].Vars) do
+      Inc(TotalVars, Length(State.Routines[R].Vars[V].Sites));
+    EmittedVars := 0;
+    SL.Add('      "vars": [');
+    for V := 0 to High(State.Routines[R].Vars) do
+      for P := 0 to High(State.Routines[R].Vars[V].Sites) do
+      begin
+        Inc(EmittedVars);
+        SL.Add('        {"name": "' + JsonEscape(State.Routines[R].Vars[V].Name) +
+          '", "detail": "' + JsonEscape(State.Routines[R].Vars[V].Detail) +
+          '", "file": "' + JsonEscape(FileDisplay(State.Routines[R].Vars[V].Sites[P].FileIdx)) +
+          '", "line": ' + IntToStr(State.Routines[R].Vars[V].Sites[P].Line) + '}' +
+          JsonSep(EmittedVars = TotalVars));
+      end;
+    SL.Add('      ]');
+    SL.Add('    }' + JsonSep(I = J));
+  end;
+  SL.Add('  ],');
+end;
+
+procedure EmitJsonScopedBlock(SL: TStringList);
+var
+  BMatch: TBlockMatch;
+  CurBlk, TotalChunks, ActiveChunk, ChunkStart, ChunkEnd, I: Integer;
+  Provs: TProvenanceEntryArray;
+begin
+  if Options.GiveBlockSpecified or (Options.WidenBlockSteps > 0) then
+  begin
+    BMatch := FindScopedBlockMatch(Options.FindPattern);
+    SL.Add('  "scoped_block": {');
+    SL.Add('    "found": ' + JsonBool(BMatch.Found) + ',');
+    if BMatch.Found and (BMatch.BlockIdx >= 0) then
+    begin
+      CurBlk := BMatch.BlockIdx;
+      ResolveBlockChunk(CurBlk, BMatch.MatchLine, TotalChunks, ActiveChunk, ChunkStart, ChunkEnd);
+      SL.Add('    "block_id": ' + IntToStr(State.LogicBlocks[CurBlk].Id) + ',');
+      SL.Add('    "label": "' + JsonEscape(State.LogicBlocks[CurBlk].LabelText) + '",');
+      SL.Add('    "file": "' + JsonEscape(FileDisplay(State.LogicBlocks[CurBlk].FileIdx)) + '",');
+      SL.Add('    "chunk": ' + IntToStr(ActiveChunk) + ',');
+      SL.Add('    "total_chunks": ' + IntToStr(TotalChunks) + ',');
+      SL.Add('    "start_line": ' + IntToStr(ChunkStart) + ',');
+      SL.Add('    "end_line": ' + IntToStr(ChunkEnd) + ',');
+      SL.Add('    "lines": [');
+      for I := ChunkStart to ChunkEnd do
+        SL.Add('      {"line": ' + IntToStr(I) + ', "text": "' +
+          JsonEscape(GetLineRaw(State.LogicBlocks[CurBlk].FileIdx, I)) + '"}' +
+          JsonSep(I = ChunkEnd));
+      SL.Add('    ],');
+      Provs := CollectChunkProvenance(State.LogicBlocks[CurBlk].FileIdx, ChunkStart, ChunkEnd,
+        State.LogicBlocks[CurBlk].OwnerRoutineIdx);
+      SL.Add('    "provenance": [');
+      for I := 0 to High(Provs) do
+        SL.Add('      {"symbol": "' + JsonEscape(Provs[I].SymbolName) +
+          '", "kind": "' + JsonEscape(Provs[I].KindLabel) +
+          '", "detail": "' + JsonEscape(Provs[I].Detail) +
+          '", "file": "' + JsonEscape(FileDisplay(Provs[I].FileIdx)) +
+          '", "line": ' + IntToStr(Provs[I].Line) +
+          ', "hint": "' + JsonEscape(Provs[I].NavHint) + '"}' +
+          JsonSep(I = High(Provs)));
+      SL.Add('    ]');
+    end
+    else
+      SL.Add('    "query": "' + JsonEscape(Options.FindPattern) + '"');
+    SL.Add('  },');
+  end;
+end;
+
+procedure EmitJsonCallers(SL: TStringList);
+var
+  CHits: TCallerHitArray;
+  I: Integer;
+begin
+  if Trim(Options.CallersTarget) <> '' then
+  begin
+    CHits := GetScopedCallerHits(Options.CallersTarget, Options.SearchInTarget);
+    SL.Add('  "callers": [');
+    for I := 0 to High(CHits) do
+      SL.Add('    {"caller": "' + JsonEscape(CHits[I].CallerRoutine) +
+        '", "file": "' + JsonEscape(FileDisplay(CHits[I].FileIdx)) +
+        '", "line": ' + IntToStr(CHits[I].Line) +
+        ', "call": "' + JsonEscape(CHits[I].CallText) + '"}' +
+        JsonSep(I = High(CHits)));
+    SL.Add('  ],');
+  end;
+end;
+
+procedure EmitJsonOrphans(SL: TStringList);
+var
+  OReachable: TBoolArray;
+  HasEntryRoots: Boolean;
+  EntrySeeded, OrphanCount, OI, R: Integer;
+begin
+  if Options.OrphansMode then
+  begin
+    ComputeRoutineReachability(OReachable, HasEntryRoots, EntrySeeded);
+    OrphanCount := 0;
+    for OI := 0 to High(OReachable) do
+      if not OReachable[OI] then
+        Inc(OrphanCount);
+    SL.Add('  "orphans": {');
+    SL.Add('    "has_entry_roots": ' + JsonBool(HasEntryRoots) + ',');
+    SL.Add('    "entry_seeded": ' + IntToStr(EntrySeeded) + ',');
+    SL.Add('    "count": ' + IntToStr(OrphanCount) + ',');
+    SL.Add('    "routines": [');
+    OI := 0;
+    for R := 0 to High(State.Routines) do
+      if not OReachable[R] then
+      begin
+        Inc(OI);
+        SL.Add('      {"name": "' + JsonEscape(State.Routines[R].Name) +
+          '", "kind": "' + JsonEscape(State.Routines[R].Kind) +
+          '", "file": "' + JsonEscape(FileDisplay(State.Routines[R].FileIdx)) +
+          '", "start_line": ' + IntToStr(State.Routines[R].StartLine) +
+          ', "end_line": ' + IntToStr(State.Routines[R].EndLine) + '}' +
+          JsonSep(OI = OrphanCount));
+      end;
+    SL.Add('    ]');
+    SL.Add('  },');
+  end;
+end;
+
+procedure EmitJsonSearchMatches(SL: TStringList);
+var
+  SHits: TSearchHitArray;
+  I: Integer;
+begin
+  if Trim(Options.SearchPattern) <> '' then
+  begin
+    SHits := GetScopedSearchHits(Options.SearchPattern, Options.SearchInTarget);
+    SL.Add('  "search_matches": [');
+    for I := 0 to High(SHits) do
+      SL.Add('    {"file": "' + JsonEscape(FileDisplay(SHits[I].FileIdx)) +
+        '", "start_line": ' + IntToStr(SHits[I].StartLine) +
+        ', "end_line": ' + IntToStr(SHits[I].EndLine) +
+        ', "col": ' + IntToStr(SHits[I].Col) +
+        ', "snippet": "' + JsonEscape(SHits[I].Snippet) + '"}' +
+        JsonSep(I = High(SHits)));
+    SL.Add('  ],');
+  end;
+end;
+
+procedure EmitJsonLinesSlice(SL: TStringList);
+var
+  SF, SA, SB, I: Integer;
+  ErrStr: string;
+begin
+  if Trim(Options.LinesSliceSpec) <> '' then
+  begin
+    SL.Add('  "lines_slice": {');
+    if not ParseLinesSliceSpec(Options.LinesSliceSpec, SF, SA, SB, ErrStr) then
+      SL.Add('    "error": "' + JsonEscape(ErrStr) + '"')
+    else
+    begin
+      if SA < 1 then SA := 1;
+      if SA > Length(State.Files[SF].Lines) then SA := Length(State.Files[SF].Lines);
+      if SB > Length(State.Files[SF].Lines) then SB := Length(State.Files[SF].Lines);
+      if SB < SA then SB := SA;
+      SL.Add('    "file": "' + JsonEscape(FileDisplay(SF)) + '",');
+      SL.Add('    "start_line": ' + IntToStr(SA) + ',');
+      SL.Add('    "end_line": ' + IntToStr(SB) + ',');
+      SL.Add('    "lines": [');
+      for I := SA to SB do
+        SL.Add('      {"line": ' + IntToStr(I) + ', "text": "' +
+          JsonEscape(GetLineRaw(SF, I)) + '"}' + JsonSep(I = SB));
+      SL.Add('    ]');
+    end;
+    SL.Add('  },');
+  end;
+end;
+
+{ True when a JSON section should be emitted.  Without --report= everything
+  is emitted; with it, only the selected sections appear. }
+function JsonSectionEnabled(const Name: string): Boolean;
+begin
+  if not Options.ReportFilterSet then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if Name = 'files' then Result := Options.ReportOpts.ShowFiles
+  else if Name = 'tree_edges' then Result := Options.ReportOpts.ShowFiles or
+    Options.ReportOpts.ShowTree
+  else if Name = 'logic_tree' then Result := Options.ReportOpts.ShowTree or
+    Options.ReportOpts.ShowBlockTree
+  else if Name = 'diagnostics' then Result := Options.ReportOpts.ShowDiag
+  else if Name = 'types' then Result := Options.ReportOpts.ShowTypes
+  else if Name = 'globals' then Result := Options.ReportOpts.ShowGlobals
+  else if Name = 'forwards' then Result := Options.ReportOpts.ShowForwards
+  else if Name = 'routines' then Result := Options.ReportOpts.ShowRoutines
+  else if Name = 'calls' then Result := Options.ReportOpts.ShowCalls
+  else if Name = 'orphans' then Result := Options.ReportOpts.ShowDiag
+  else if Name = 'search' then Result := Options.ReportOpts.ShowFiles
+  else if Name = 'lines' then Result := Options.ReportOpts.ShowFiles
+  else Result := True;
+end;
+
 function BuildJsonReport(ExitCode: Integer): string;
 var
 SL: TStringList;
-Unimpl, I, J, T, G, P, F, R, V, TotalVars, EmittedVars, SF, SA, SB: Integer;
-CurBlk, TotalChunks, ActiveChunk, ChunkStart, ChunkEnd: Integer;
-CHits: TCallerHitArray;
-SHits: TSearchHitArray;
-BMatch: TBlockMatch;
-Provs: TProvenanceEntryArray;
-ErrStr: string;
-  OReachable: TBoolArray;
-  HasEntryRoots: Boolean;
-  EntrySeeded, OrphanCount, OI: Integer;
-  JsonOrder: TIntArray;
-  JI, JJ, JT: Integer;
+  Unimpl, I, J, T, G, P, F: Integer;
+
 begin
 SL := TStringList.Create;
 try
@@ -5295,13 +6378,18 @@ SL.Add('    "syntax_issues": ' + IntToStr(Length(State.Diags)) + ',');
 SL.Add('    "unimplemented_decls": ' + IntToStr(Unimpl));
 SL.Add('  },');
 
+  if JsonSectionEnabled('files') then
+  begin
 SL.Add('  "files": [');
 for F := 0 to High(State.Files) do
   SL.Add('    {"file": "' + JsonEscape(State.Files[F].DisplayName) +
     '", "lines": ' + IntToStr(Length(State.Files[F].Lines)) + '}' +
     JsonSep(F = High(State.Files)));
 SL.Add('  ],');
+  end;
 
+  if JsonSectionEnabled('tree_edges') then
+  begin
 SL.Add('  "tree_edges": [');
 for I := 0 to High(State.TreeEdges) do
   SL.Add('    {"parent_file": "' + JsonEscape(FileDisplay(State.TreeEdges[I].ParentFileIdx)) +
@@ -5311,43 +6399,15 @@ for I := 0 to High(State.TreeEdges) do
     '", "inside_routine": "' + JsonEscape(State.TreeEdges[I].InsideRoutine) + '"}' +
     JsonSep(I = High(State.TreeEdges)));
 SL.Add('  ],');
-
-SL.Add('  "logic_tree": [');
-JsonOrder := nil;
-for I := 0 to High(State.LogicBlocks) do
-begin
-  SetLength(JsonOrder, Length(JsonOrder) + 1);
-  JsonOrder[High(JsonOrder)] := I;
-end;
-for JI := 1 to High(JsonOrder) do
-begin
-  JT := JsonOrder[JI];
-  JJ := JI - 1;
-  while (JJ >= 0) and
-        ((State.LogicBlocks[JsonOrder[JJ]].FileIdx > State.LogicBlocks[JT].FileIdx) or
-         ((State.LogicBlocks[JsonOrder[JJ]].FileIdx = State.LogicBlocks[JT].FileIdx) and
-          (State.LogicBlocks[JsonOrder[JJ]].StartLine > State.LogicBlocks[JT].StartLine))) do
-  begin
-    JsonOrder[JJ + 1] := JsonOrder[JJ];
-    Dec(JJ);
   end;
-  JsonOrder[JJ + 1] := JT;
-end;
-for JI := 0 to High(JsonOrder) do
-begin
-  I := JsonOrder[JI];
-  SL.Add('    {"id": ' + IntToStr(State.LogicBlocks[I].Id) +
-    ', "type": "' + LogicBlockTypeTag(State.LogicBlocks[I].Kind) +
-    '", "label": "' + JsonEscape(State.LogicBlocks[I].LabelText) +
-    '", "parent_id": ' + IntToStr(State.LogicBlocks[I].ParentIdx + 1) +
-    ', "depth": ' + IntToStr(State.LogicBlocks[I].Depth) +
-    ', "file": "' + JsonEscape(FileDisplay(State.LogicBlocks[I].FileIdx)) +
-    '", "start_line": ' + IntToStr(State.LogicBlocks[I].StartLine) +
-    ', "end_line": ' + IntToStr(State.LogicBlocks[I].EndLine) + '}' +
-    JsonSep(JI = High(JsonOrder)));
-end;
-SL.Add('  ],');
 
+  if JsonSectionEnabled('logic_tree') then
+  begin
+  EmitJsonLogicTree(SL);
+  end;
+
+  if JsonSectionEnabled('diagnostics') then
+  begin
 SL.Add('  "diagnostics": [');
 for I := 0 to High(State.Diags) do
   SL.Add('    {"file": "' + JsonEscape(FileDisplay(State.Diags[I].FileIdx)) +
@@ -5358,7 +6418,10 @@ for I := 0 to High(State.Diags) do
     '", "snippet": "' + JsonEscape(State.Diags[I].Snippet) + '"}' +
     JsonSep(I = High(State.Diags)));
 SL.Add('  ],');
+  end;
 
+  if JsonSectionEnabled('types') then
+  begin
 SL.Add('  "types": [');
 J := 0;
 for T := 0 to High(State.Types) do
@@ -5378,7 +6441,10 @@ begin
     JsonSep(I = J));
 end;
 SL.Add('  ],');
+  end;
 
+  if JsonSectionEnabled('globals') then
+  begin
 SL.Add('  "globals": [');
 J := 0;
 for G := 0 to High(State.Globals) do
@@ -5398,7 +6464,10 @@ begin
     JsonSep(I = J));
 end;
 SL.Add('  ],');
+  end;
 
+  if JsonSectionEnabled('forwards') then
+  begin
 SL.Add('  "forwards": [');
 J := 0;
 for P := 0 to High(State.Forwards) do
@@ -5420,171 +6489,35 @@ begin
     JsonSep(I = J));
 end;
 SL.Add('  ],');
-
-SL.Add('  "routines": [');
-J := 0;
-for R := 0 to High(State.Routines) do
-  if StrContainsCI(State.Routines[R].Name, Options.FindPattern) and InFindScope(State.Routines[R].FileIdx, State.Routines[R].StartLine) then
-    Inc(J);
-I := 0;
-for R := 0 to High(State.Routines) do
-begin
-  if not (StrContainsCI(State.Routines[R].Name, Options.FindPattern) and InFindScope(State.Routines[R].FileIdx, State.Routines[R].StartLine)) then
-    Continue;
-  Inc(I);
-  SL.Add('    {');
-  SL.Add('      "name": "' + JsonEscape(State.Routines[R].Name) + '",');
-  SL.Add('      "kind": "' + JsonEscape(State.Routines[R].Kind) + '",');
-  SL.Add('      "return_type": "' + JsonEscape(State.Routines[R].ReturnType) + '",');
-  SL.Add('      "file": "' + JsonEscape(FileDisplay(State.Routines[R].FileIdx)) + '",');
-  SL.Add('      "start_line": ' + IntToStr(State.Routines[R].StartLine) + ',');
-  SL.Add('      "end_line": ' + IntToStr(State.Routines[R].EndLine) + ',');
-  EmitUsageListJson(SL, 'params', State.Routines[R].Params, '      ');
-  EmitUsageListJson(SL, 'locals', State.Routines[R].Locals, '      ');
-  EmitUsageListJson(SL, 'assigns', State.Routines[R].Assigns, '      ');
-  EmitUsageListJson(SL, 'calls', State.Routines[R].Calls, '      ');
-  TotalVars := 0;
-  for V := 0 to High(State.Routines[R].Vars) do
-    Inc(TotalVars, Length(State.Routines[R].Vars[V].Sites));
-  EmittedVars := 0;
-  SL.Add('      "vars": [');
-  for V := 0 to High(State.Routines[R].Vars) do
-    for P := 0 to High(State.Routines[R].Vars[V].Sites) do
-    begin
-      Inc(EmittedVars);
-      SL.Add('        {"name": "' + JsonEscape(State.Routines[R].Vars[V].Name) +
-        '", "detail": "' + JsonEscape(State.Routines[R].Vars[V].Detail) +
-        '", "file": "' + JsonEscape(FileDisplay(State.Routines[R].Vars[V].Sites[P].FileIdx)) +
-        '", "line": ' + IntToStr(State.Routines[R].Vars[V].Sites[P].Line) + '}' +
-        JsonSep(EmittedVars = TotalVars));
-    end;
-  SL.Add('      ]');
-  SL.Add('    }' + JsonSep(I = J));
-end;
-SL.Add('  ],');
-
-if Options.GiveBlockSpecified or (Options.WidenBlockSteps > 0) then
-begin
-  BMatch := FindScopedBlockMatch(Options.FindPattern);
-  SL.Add('  "scoped_block": {');
-  SL.Add('    "found": ' + JsonBool(BMatch.Found) + ',');
-  if BMatch.Found and (BMatch.BlockIdx >= 0) then
-  begin
-    CurBlk := BMatch.BlockIdx;
-    ResolveBlockChunk(CurBlk, BMatch.MatchLine, TotalChunks, ActiveChunk, ChunkStart, ChunkEnd);
-
-
-    SL.Add('    "block_id": ' + IntToStr(State.LogicBlocks[CurBlk].Id) + ',');
-    SL.Add('    "label": "' + JsonEscape(State.LogicBlocks[CurBlk].LabelText) + '",');
-    SL.Add('    "file": "' + JsonEscape(FileDisplay(State.LogicBlocks[CurBlk].FileIdx)) + '",');
-    SL.Add('    "chunk": ' + IntToStr(ActiveChunk) + ',');
-    SL.Add('    "total_chunks": ' + IntToStr(TotalChunks) + ',');
-    SL.Add('    "start_line": ' + IntToStr(ChunkStart) + ',');
-    SL.Add('    "end_line": ' + IntToStr(ChunkEnd) + ',');
-    SL.Add('    "lines": [');
-    for I := ChunkStart to ChunkEnd do
-      SL.Add('      {"line": ' + IntToStr(I) + ', "text": "' +
-        JsonEscape(GetLineRaw(State.LogicBlocks[CurBlk].FileIdx, I)) + '"}' +
-        JsonSep(I = ChunkEnd));
-    SL.Add('    ],');
-
-    Provs := CollectChunkProvenance(State.LogicBlocks[CurBlk].FileIdx, ChunkStart, ChunkEnd,
-      State.LogicBlocks[CurBlk].OwnerRoutineIdx);
-    SL.Add('    "provenance": [');
-    for I := 0 to High(Provs) do
-      SL.Add('      {"symbol": "' + JsonEscape(Provs[I].SymbolName) +
-        '", "kind": "' + JsonEscape(Provs[I].KindLabel) +
-        '", "detail": "' + JsonEscape(Provs[I].Detail) +
-        '", "file": "' + JsonEscape(FileDisplay(Provs[I].FileIdx)) +
-        '", "line": ' + IntToStr(Provs[I].Line) +
-        ', "hint": "' + JsonEscape(Provs[I].NavHint) + '"}' +
-        JsonSep(I = High(Provs)));
-    SL.Add('    ]');
-  end
-  else
-    SL.Add('    "query": "' + JsonEscape(Options.FindPattern) + '"');
-
-  SL.Add('  },');
-end;
-
-if Trim(Options.CallersTarget) <> '' then
-begin
-  CHits := GetScopedCallerHits(Options.CallersTarget, Options.SearchInTarget);
-
-  SL.Add('  "callers": [');
-  for I := 0 to High(CHits) do
-    SL.Add('    {"caller": "' + JsonEscape(CHits[I].CallerRoutine) +
-      '", "file": "' + JsonEscape(FileDisplay(CHits[I].FileIdx)) +
-      '", "line": ' + IntToStr(CHits[I].Line) +
-      ', "call": "' + JsonEscape(CHits[I].CallText) + '"}' +
-      JsonSep(I = High(CHits)));
-  SL.Add('  ],');
-end;
-if Options.OrphansMode then
-begin
-  ComputeRoutineReachability(OReachable, HasEntryRoots, EntrySeeded);
-  OrphanCount := 0;
-  for OI := 0 to High(OReachable) do
-    if not OReachable[OI] then
-      Inc(OrphanCount);
-  SL.Add('  "orphans": {');
-  SL.Add('    "has_entry_roots": ' + JsonBool(HasEntryRoots) + ',');
-  SL.Add('    "entry_seeded": ' + IntToStr(EntrySeeded) + ',');
-  SL.Add('    "count": ' + IntToStr(OrphanCount) + ',');
-  SL.Add('    "routines": [');
-  OI := 0;
-  for R := 0 to High(State.Routines) do
-    if not OReachable[R] then
-    begin
-      Inc(OI);
-      SL.Add('      {"name": "' + JsonEscape(State.Routines[R].Name) +
-        '", "kind": "' + JsonEscape(State.Routines[R].Kind) +
-        '", "file": "' + JsonEscape(FileDisplay(State.Routines[R].FileIdx)) +
-        '", "start_line": ' + IntToStr(State.Routines[R].StartLine) +
-        ', "end_line": ' + IntToStr(State.Routines[R].EndLine) + '}' +
-        JsonSep(OI = OrphanCount));
-    end;
-  SL.Add('    ]');
-  SL.Add('  },');
-end;
-
-
-
-if Trim(Options.SearchPattern) <> '' then
-begin
-  SHits := GetScopedSearchHits(Options.SearchPattern, Options.SearchInTarget);
-
-  SL.Add('  "search_matches": [');
-  for I := 0 to High(SHits) do
-    SL.Add('    {"file": "' + JsonEscape(FileDisplay(SHits[I].FileIdx)) +
-      '", "start_line": ' + IntToStr(SHits[I].StartLine) +
-      ', "end_line": ' + IntToStr(SHits[I].EndLine) +
-      ', "col": ' + IntToStr(SHits[I].Col) +
-      ', "snippet": "' + JsonEscape(SHits[I].Snippet) + '"}' +
-      JsonSep(I = High(SHits)));
-  SL.Add('  ],');
-end;
-
-if Trim(Options.LinesSliceSpec) <> '' then
-begin
-  SL.Add('  "lines_slice": {');
-  if not ParseLinesSliceSpec(Options.LinesSliceSpec, SF, SA, SB, ErrStr) then
-    SL.Add('    "error": "' + JsonEscape(ErrStr) + '"')
-  else
-  begin
-    if SA < 1 then SA := 1;
-    if SB > Length(State.Files[SF].Lines) then SB := Length(State.Files[SF].Lines);
-    SL.Add('    "file": "' + JsonEscape(FileDisplay(SF)) + '",');
-    SL.Add('    "start_line": ' + IntToStr(SA) + ',');
-    SL.Add('    "end_line": ' + IntToStr(SB) + ',');
-    SL.Add('    "lines": [');
-    for I := SA to SB do
-      SL.Add('      {"line": ' + IntToStr(I) + ', "text": "' +
-        JsonEscape(GetLineRaw(SF, I)) + '"}' + JsonSep(I = SB));
-    SL.Add('    ]');
   end;
-  SL.Add('  },');
-end;
+
+  if JsonSectionEnabled('routines') then
+  begin
+  EmitJsonRoutineSection(SL);
+  end;
+
+  EmitJsonScopedBlock(SL);
+
+  if JsonSectionEnabled('calls') then
+  begin
+  EmitJsonCallers(SL);
+  end;
+  if JsonSectionEnabled('orphans') then
+  begin
+  EmitJsonOrphans(SL);
+  end;
+
+
+
+  if JsonSectionEnabled('search') then
+  begin
+  EmitJsonSearchMatches(SL);
+  end;
+
+  if JsonSectionEnabled('lines') then
+  begin
+  EmitJsonLinesSlice(SL);
+  end;
 
 SL.Add('  "complete": true');
 SL.Add('}');
@@ -5596,61 +6529,25 @@ SL.Free;
 end;
 end;
 
-function BuildTextReport(ExitCode: Integer): string;
+procedure EmitTextScopedBlock(SL: TStringList);
 var
-SL: TStringList;
-Unimpl, I, F, T, G, P, R, K, SF, SA, SB, CurBlk: Integer;
-TotalChunks, ActiveChunk, ChunkStart, ChunkEnd, CurChain, NextWiden: Integer;
-Visited: TBoolArray;
-SHits: TSearchHitArray;
-CHits: TCallerHitArray;
-BMatch: TBlockMatch;
-Provs: TProvenanceEntryArray;
-ErrStr, SigStr, ChainStr, CacheTag: string;
-HasContent, HdrPrinted, AnyPerFile: Boolean;
-  OReachable: TBoolArray;
-  HasEntryRoots: Boolean;
-  EntrySeeded, OrphanCount, OI: Integer;
-  RootOrder: TIntArray;
-  RI, RJ, RTmp, RCnt: Integer;
-
+  BMatch: TBlockMatch;
+  Provs: TProvenanceEntryArray;
+  CurBlk, TotalChunks, ActiveChunk, ChunkStart, ChunkEnd, CurChain, NextWiden, K: Integer;
+  ChainStr, SigStr: string;
 begin
-SL := TStringList.Create;
-try
-Unimpl := CountUnimplementedDecls;
-if CacheLoaded then
-CacheTag := ' | Cache: hit'
-else
-CacheTag := '';
-
-SL.Add('GSLine paths are the primary statement handles (use -gsline); -glines is deprecated.');
-SL.Add('================================================================');
-SL.Add('FPCTOOLS AUDIT REPORT (fpctools ' + FPCAUDIT_VERSION + ', parser ' + IntToStr(FPCAUDIT_PARSER_VERSION) + ')');
-SL.Add('Files parsed: ' + IntToStr(Length(State.Files)) +
-  ' | Types: ' + IntToStr(Length(State.Types)) +
-  ' | Routines: ' + IntToStr(Length(State.Routines)) +
-  ' | Syntax issues: ' + IntToStr(Length(State.Diags)) +
-  ' | Unimplemented decls: ' + IntToStr(Unimpl) +
-  ' | ExitMask: ' + IntToStr(ExitCode) + CacheTag);
-SL.Add('================================================================');
-SL.Add('');
-
-{ Scoped Block & Chunk Retrieval (--find ... --give-block / --widen) }
-if Options.GiveBlockSpecified or (Options.WidenBlockSteps > 0) then
-begin
-  SL.Add('=== SCOPED BLOCK RETRIEVAL ===');
-  BMatch := FindScopedBlockMatch(Options.FindPattern);
-  if not BMatch.Found then
-    SL.Add('  No matching block or symbol found for query: "' + Options.FindPattern + '"')
-
+  if Options.GiveBlockSpecified or (Options.WidenBlockSteps > 0) then
+  begin
+    SL.Add('=== SCOPED BLOCK RETRIEVAL ===');
+    BMatch := FindScopedBlockMatch(Options.FindPattern);
+    if not BMatch.Found then
+      SL.Add('  No matching block or symbol found for query: "' + Options.FindPattern + '"')
   else
   begin
     CurBlk := BMatch.BlockIdx;
     if CurBlk >= 0 then
     begin
       ResolveBlockChunk(CurBlk, BMatch.MatchLine, TotalChunks, ActiveChunk, ChunkStart, ChunkEnd);
-
-
       SL.Add('  Block [' + LogicBlockTypeTag(State.LogicBlocks[CurBlk].Kind) + ' #' + IntToStr(State.LogicBlocks[CurBlk].Id) + ']: ' +
         State.LogicBlocks[CurBlk].LabelText + ' ("' + FileDisplay(State.LogicBlocks[CurBlk].FileIdx) +
         '": Lines ' + IntToStr(State.LogicBlocks[CurBlk].StartLine) + '..' +
@@ -5661,7 +6558,6 @@ begin
         SL.Add('  Next chunk hint: --find "#' + IntToStr(State.LogicBlocks[CurBlk].Id) +
           '" --give-block ' + IntToStr(ActiveChunk + 1) +
           ' --block-size ' + IntToStr(Options.BlockChunkSize));
-
       ChainStr := '';
       CurChain := CurBlk;
       NextWiden := 1;
@@ -5679,10 +6575,8 @@ begin
         CurChain := State.LogicBlocks[CurChain].ParentIdx;
       end;
       SL.Add('  Scope chain (innermost -> outermost): ' + ChainStr);
-
       EmitSourceSliceText(SL, State.LogicBlocks[CurBlk].FileIdx, ChunkStart, ChunkEnd,
         '  ', BMatch.MatchLine);
-
       Provs := CollectChunkProvenance(State.LogicBlocks[CurBlk].FileIdx, ChunkStart, ChunkEnd,
         State.LogicBlocks[CurBlk].OwnerRoutineIdx);
       if Length(Provs) > 0 then
@@ -5708,224 +6602,252 @@ begin
     end;
   end;
   SL.Add('');
+  end;
 end;
 
-if Trim(Options.SearchPattern) <> '' then
+procedure EmitTextSearch(SL: TStringList);
+var
+  SHits: TSearchHitArray;
+  I: Integer;
 begin
-  SHits := GetScopedSearchHits(Options.SearchPattern, Options.SearchInTarget);
-
-  if Trim(Options.SearchInTarget) <> '' then
-    SL.Add('=== PASCAL TOKEN SEARCH: ' + Options.SearchPattern + ' in ' + Options.SearchInTarget + ' (' + IntToStr(Length(SHits)) + ' match(es)) ===')
-  else
-    SL.Add('=== PASCAL TOKEN SEARCH: ' + Options.SearchPattern + ' (' + IntToStr(Length(SHits)) + ' match(es)) ===');
-  for I := 0 to High(SHits) do
+  if Trim(Options.SearchPattern) <> '' then
   begin
-    if SHits[I].StartLine = SHits[I].EndLine then
-      SL.Add('  "' + FileDisplay(SHits[I].FileIdx) + '": Line ' +
-        IntToStr(SHits[I].StartLine) + ', Col ' + IntToStr(SHits[I].Col) +
-        ' -> ' + SHits[I].Snippet)
+    SHits := GetScopedSearchHits(Options.SearchPattern, Options.SearchInTarget);
+    if Trim(Options.SearchInTarget) <> '' then
+      SL.Add('=== PASCAL TOKEN SEARCH: ' + Options.SearchPattern + ' in ' + Options.SearchInTarget + ' (' + IntToStr(Length(SHits)) + ' match(es)) ===')
     else
-      SL.Add('  "' + FileDisplay(SHits[I].FileIdx) + '": Lines ' +
-        IntToStr(SHits[I].StartLine) + '..' + IntToStr(SHits[I].EndLine) +
-        ', Col ' + IntToStr(SHits[I].Col) + ' -> ' + SHits[I].Snippet);
-  end;
-  SL.Add('');
-end;
-
-if Trim(Options.CallersTarget) <> '' then
-begin
-  CHits := GetScopedCallerHits(Options.CallersTarget, Options.SearchInTarget);
-
-  if Trim(Options.SearchInTarget) <> '' then
-    SL.Add('=== CALLERS OF: ' + Options.CallersTarget + ' in ' + Options.SearchInTarget +
-      ' (' + IntToStr(Length(CHits)) + ' site(s)) ===')
-  else
-    SL.Add('=== CALLERS OF: ' + Options.CallersTarget + ' (' + IntToStr(Length(CHits)) + ' site(s)) ===');
-  for I := 0 to High(CHits) do
-    SL.Add('  "' + FileDisplay(CHits[I].FileIdx) + '": Line ' +
-      IntToStr(CHits[I].Line) + ' in ' + CHits[I].CallerRoutine + ' -> ' + CHits[I].CallText);
-  SL.Add('');
-end;
-if Options.OrphansMode then
-begin
-  ComputeRoutineReachability(OReachable, HasEntryRoots, EntrySeeded);
-  OrphanCount := 0;
-  for OI := 0 to High(OReachable) do
-    if not OReachable[OI] then
-      Inc(OrphanCount);
-  SL.Add('=== POTENTIAL ORPHANS / UNREACHABLE ROUTINES (' + IntToStr(OrphanCount) + ' candidate(s)) ===');
-  if not HasEntryRoots then
-    SL.Add('  Note: no top-level entry block (main begin/initialization/finalization) found;')
-  else
-    SL.Add('  Reachability seeded from top-level entry block(s); entry-referenced routines: ' + IntToStr(EntrySeeded) + '.');
-  SL.Add('  Analysis is conservative and closed-world: routines may be reachable via callbacks, exports,');
-  SL.Add('  published methods, external units, or calls not tracked as direct call/var references.');
-  SL.Add('');
-  if OrphanCount = 0 then
-    SL.Add('  (none)')
-  else
-    for OI := 0 to High(State.Routines) do
-      if not OReachable[OI] then
-        SL.Add('  "' + FileDisplay(State.Routines[OI].FileIdx) + '": Line ' +
-          IntToStr(State.Routines[OI].StartLine) + '  ' +
-          State.Routines[OI].Kind + ' ' + State.Routines[OI].Name +
-          '  (Lines ' + IntToStr(State.Routines[OI].StartLine) + '..' +
-          IntToStr(State.Routines[OI].EndLine) + ')');
-  SL.Add('');
-end;
-
-
-
-if Trim(Options.LinesSliceSpec) <> '' then
-begin
-  SL.Add('=== SOURCE LINES: ' + Options.LinesSliceSpec + ' ===');
-  if not ParseLinesSliceSpec(Options.LinesSliceSpec, SF, SA, SB, ErrStr) then
-    SL.Add('  [ERROR] ' + ErrStr)
-  else
-    EmitSourceSliceText(SL, SF, SA, SB, '  ');
-  SL.Add('');
-end;
-
-if Options.ReportOpts.ShowTree then
-begin
-  SL.Add('=== FILE & INCLUDE TREE ===');
-  if Length(State.Files) > 0 then
-  begin
-    SetLength(Visited, Length(State.Files));
-    Visited[0] := True;
-    SL.Add('+ Line 1: ' + State.Files[0].DisplayName + ' (' +
-      IntToStr(Length(State.Files[0].Lines)) + ' lines)');
-    WalkIncludeTree(SL, 0, '', Visited);
-  end;
-  SL.Add('');
-end;
-
-if Options.ReportOpts.ShowBlockTree then
-begin
-  SL.Add('=== LOGIC & ROUTINE BLOCK TREE ===');
-  for F := 0 to High(State.Files) do
-  begin
-    HasContent := False;
-    for I := 0 to High(State.LogicBlocks) do
-      if (State.LogicBlocks[I].FileIdx = F) and (State.LogicBlocks[I].ParentIdx < 0) then
-      begin
-        HasContent := True;
-        Break;
-      end;
-    if not HasContent then
-      Continue;
-    SL.Add('File: "' + State.Files[F].DisplayName + '"');
-    { Prototype: emit root containers in document order (GAP_ blocks are appended last). }
-    RootOrder := nil;
-    RCnt := 0;
-    for I := 0 to High(State.LogicBlocks) do
-      if (State.LogicBlocks[I].FileIdx = F) and (State.LogicBlocks[I].ParentIdx < 0) then
-      begin
-        SetLength(RootOrder, RCnt + 1);
-        RootOrder[RCnt] := I;
-        Inc(RCnt);
-      end;
-    for RI := 1 to RCnt - 1 do
+      SL.Add('=== PASCAL TOKEN SEARCH: ' + Options.SearchPattern + ' (' + IntToStr(Length(SHits)) + ' match(es)) ===');
+    for I := 0 to High(SHits) do
     begin
-      RTmp := RootOrder[RI];
-      RJ := RI - 1;
-      while (RJ >= 0) and
-            (State.LogicBlocks[RootOrder[RJ]].StartLine > State.LogicBlocks[RTmp].StartLine) do
-      begin
-        RootOrder[RJ + 1] := RootOrder[RJ];
-        Dec(RJ);
-      end;
-      RootOrder[RJ + 1] := RTmp;
+      if SHits[I].StartLine = SHits[I].EndLine then
+        SL.Add('  "' + FileDisplay(SHits[I].FileIdx) + '": Line ' +
+          IntToStr(SHits[I].StartLine) + ', Col ' + IntToStr(SHits[I].Col) +
+          ' -> ' + SHits[I].Snippet)
+      else
+        SL.Add('  "' + FileDisplay(SHits[I].FileIdx) + '": Lines ' +
+          IntToStr(SHits[I].StartLine) + '..' + IntToStr(SHits[I].EndLine) +
+          ', Col ' + IntToStr(SHits[I].Col) + ' -> ' + SHits[I].Snippet);
     end;
-    for RI := 0 to RCnt - 1 do
-      WalkLogicBlockTree(SL, RootOrder[RI], 0, '  ');
+    SL.Add('');
   end;
-  SL.Add('');
 end;
 
-if Options.ReportOpts.ShowDiag then
+procedure EmitTextCallers(SL: TStringList);
+var
+  CHits: TCallerHitArray;
+  I: Integer;
 begin
-  SL.Add('=== SYNTAX & STRUCTURAL DIAGNOSTICS ===');
-  if (Length(State.Diags) > 0) or (Unimpl > 0) then
+  if Trim(Options.CallersTarget) <> '' then
   begin
-    for I := 0 to High(State.Diags) do
+    CHits := GetScopedCallerHits(Options.CallersTarget, Options.SearchInTarget);
+    if Trim(Options.SearchInTarget) <> '' then
+      SL.Add('=== CALLERS OF: ' + Options.CallersTarget + ' in ' + Options.SearchInTarget +
+        ' (' + IntToStr(Length(CHits)) + ' site(s)) ===')
+    else
+      SL.Add('=== CALLERS OF: ' + Options.CallersTarget + ' (' + IntToStr(Length(CHits)) + ' site(s)) ===');
+    for I := 0 to High(CHits) do
+      SL.Add('  "' + FileDisplay(CHits[I].FileIdx) + '": Line ' +
+        IntToStr(CHits[I].Line) + ' in ' + CHits[I].CallerRoutine + ' -> ' + CHits[I].CallText);
+    SL.Add('');
+  end;
+end;
+
+procedure EmitTextOrphans(SL: TStringList);
+var
+  OReachable: TBoolArray;
+  HasEntryRoots: Boolean;
+  EntrySeeded, OrphanCount, OI: Integer;
+begin
+  if Options.OrphansMode then
+  begin
+    ComputeRoutineReachability(OReachable, HasEntryRoots, EntrySeeded);
+    OrphanCount := 0;
+    for OI := 0 to High(OReachable) do
+      if not OReachable[OI] then Inc(OrphanCount);
+    SL.Add('=== POTENTIAL ORPHANS / UNREACHABLE ROUTINES (' + IntToStr(OrphanCount) + ' candidate(s)) ===');
+    if not HasEntryRoots then
+      SL.Add('  Note: no top-level entry block (main begin/initialization/finalization) found;')
+    else
+      SL.Add('  Reachability seeded from top-level entry block(s); entry-referenced routines: ' + IntToStr(EntrySeeded) + '.');
+    SL.Add('  Analysis is conservative and closed-world: routines may be reachable via callbacks, exports,');
+    SL.Add('  published methods, external units, or calls not tracked as direct call/var references.');
+    SL.Add('');
+    if OrphanCount = 0 then
+      SL.Add('  (none)')
+    else
+      for OI := 0 to High(State.Routines) do
+        if not OReachable[OI] then
+          SL.Add('  "' + FileDisplay(State.Routines[OI].FileIdx) + '": Line ' +
+            IntToStr(State.Routines[OI].StartLine) + '  ' +
+            State.Routines[OI].Kind + ' ' + State.Routines[OI].Name +
+            '  (Lines ' + IntToStr(State.Routines[OI].StartLine) + '..' +
+            IntToStr(State.Routines[OI].EndLine) + ')');
+    SL.Add('');
+  end;
+end;
+
+procedure EmitTextLinesSlice(SL: TStringList);
+var
+  SF, SA, SB: Integer;
+  ErrStr: string;
+begin
+  if Trim(Options.LinesSliceSpec) <> '' then
+  begin
+    SL.Add('=== SOURCE LINES: ' + Options.LinesSliceSpec + ' ===');
+    if not ParseLinesSliceSpec(Options.LinesSliceSpec, SF, SA, SB, ErrStr) then
+      SL.Add('  [ERROR] ' + ErrStr)
+    else
+      EmitSourceSliceText(SL, SF, SA, SB, '  ');
+    SL.Add('');
+  end;
+end;
+
+procedure EmitTextFileTree(SL: TStringList);
+var
+  Visited: TBoolArray;
+begin
+  if Options.ReportOpts.ShowTree then
+  begin
+    SL.Add('=== FILE & INCLUDE TREE ===');
+    if Length(State.Files) > 0 then
     begin
-      SL.Add(IntToStr(I + 1) + '. ' + GSLocationTag(State.Diags[I].FileIdx, State.Diags[I].Line) +
-        '[ERROR bit=' + IntToStr(State.Diags[I].CategoryBit) +
-        '] "' + FileDisplay(State.Diags[I].FileIdx) + '": Line ' +
-        IntToStr(State.Diags[I].Line) + ', Col ' + IntToStr(State.Diags[I].Col) +
-        ' - ' + State.Diags[I].Message);
-      if State.Diags[I].Snippet <> '' then
-        SL.Add('   Offending line:  ' + State.Diags[I].Snippet);
-      if State.Diags[I].ExtraLabel <> '' then
-        SL.Add('   ' + State.Diags[I].ExtraLabel + ' ' + State.Diags[I].ExtraSnippet);
-      if State.Diags[I].LastGoodBlock.Valid then
-        SL.Add('   Last good block: "' + FileDisplay(State.Diags[I].LastGoodBlock.FileIdx) +
-          '": Line ' + IntToStr(State.Diags[I].LastGoodBlock.Line) + ' (' +
-          State.Diags[I].LastGoodBlock.Desc + ') -> ' + State.Diags[I].LastGoodBlock.Snippet);
-      if State.Diags[I].LastGoodStmt.Valid then
-        SL.Add('   Last good stmt:  "' + FileDisplay(State.Diags[I].LastGoodStmt.FileIdx) +
-          '": Line ' + IntToStr(State.Diags[I].LastGoodStmt.Line) + ' (' +
-          State.Diags[I].LastGoodStmt.Desc + ') -> ' + State.Diags[I].LastGoodStmt.Snippet);
+      SetLength(Visited, Length(State.Files));
+      Visited[0] := True;
+      SL.Add('+ Line 1: ' + State.Files[0].DisplayName + ' (' +
+        IntToStr(Length(State.Files[0].Lines)) + ' lines)');
+      WalkIncludeTree(SL, 0, '', Visited);
+    end;
+    SL.Add('');
+  end;
+end;
+
+procedure EmitTextBlockTree(SL: TStringList);
+var
+  RootOrder: TIntArray;
+  RI, RJ, RTmp, RCnt, F, I: Integer;
+  HasContent: Boolean;
+begin
+  if Options.ReportOpts.ShowBlockTree then
+  begin
+    SL.Add('=== LOGIC & ROUTINE BLOCK TREE ===');
+    for F := 0 to High(State.Files) do
+    begin
+      HasContent := False;
+      for I := 0 to High(State.LogicBlocks) do
+        if (State.LogicBlocks[I].FileIdx = F) and (State.LogicBlocks[I].ParentIdx < 0) then
+        begin
+          HasContent := True;
+          Break;
+        end;
+      if not HasContent then Continue;
+      SL.Add('File: "' + State.Files[F].DisplayName + '"');
+      RootOrder := nil;
+      RCnt := 0;
+      for I := 0 to High(State.LogicBlocks) do
+        if (State.LogicBlocks[I].FileIdx = F) and (State.LogicBlocks[I].ParentIdx < 0) then
+        begin
+          SetLength(RootOrder, RCnt + 1);
+          RootOrder[RCnt] := I;
+          Inc(RCnt);
+        end;
+      for RI := 1 to RCnt - 1 do
+      begin
+        RTmp := RootOrder[RI];
+        RJ := RI - 1;
+        while (RJ >= 0) and
+              (State.LogicBlocks[RootOrder[RJ]].StartLine > State.LogicBlocks[RTmp].StartLine) do
+        begin
+          RootOrder[RJ + 1] := RootOrder[RJ];
+          Dec(RJ);
+        end;
+        RootOrder[RJ + 1] := RTmp;
+      end;
+      for RI := 0 to RCnt - 1 do
+        WalkLogicBlockTree(SL, RootOrder[RI], 0, '  ');
+    end;
+    SL.Add('');
+  end;
+end;
+
+procedure EmitTextDiagnostics(SL: TStringList; Unimpl: Integer);
+var
+  I: Integer;
+begin
+  if Options.ReportOpts.ShowDiag then
+  begin
+    SL.Add('=== SYNTAX & STRUCTURAL DIAGNOSTICS ===');
+    if (Length(State.Diags) > 0) or (Unimpl > 0) then
+    begin
+      for I := 0 to High(State.Diags) do
+      begin
+        SL.Add(IntToStr(I + 1) + '. ' + GSLocationTag(State.Diags[I].FileIdx, State.Diags[I].Line) +
+          '[ERROR bit=' + IntToStr(State.Diags[I].CategoryBit) +
+          '] "' + FileDisplay(State.Diags[I].FileIdx) + '": Line ' +
+          IntToStr(State.Diags[I].Line) + ', Col ' + IntToStr(State.Diags[I].Col) +
+          ' - ' + State.Diags[I].Message);
+        if State.Diags[I].Snippet <> '' then
+          SL.Add('   Offending line:  ' + State.Diags[I].Snippet);
+        if State.Diags[I].ExtraLabel <> '' then
+          SL.Add('   ' + State.Diags[I].ExtraLabel + ' ' + State.Diags[I].ExtraSnippet);
+        if State.Diags[I].LastGoodBlock.Valid then
+          SL.Add('   Last good block: "' + FileDisplay(State.Diags[I].LastGoodBlock.FileIdx) +
+            '": Line ' + IntToStr(State.Diags[I].LastGoodBlock.Line) + ' (' +
+            State.Diags[I].LastGoodBlock.Desc + ') -> ' + State.Diags[I].LastGoodBlock.Snippet);
+        if State.Diags[I].LastGoodStmt.Valid then
+          SL.Add('   Last good stmt:  "' + FileDisplay(State.Diags[I].LastGoodStmt.FileIdx) +
+            '": Line ' + IntToStr(State.Diags[I].LastGoodStmt.Line) + ' (' +
+            State.Diags[I].LastGoodStmt.Desc + ') -> ' + State.Diags[I].LastGoodStmt.Snippet);
+        SL.Add('');
+      end;
+      for I := 0 to High(State.Forwards) do
+        if State.Forwards[I].RequiresImpl and (State.Forwards[I].ImplFileIdx < 0) then
+          SL.Add(GSLocationTag(State.Forwards[I].FileIdx, State.Forwards[I].Line) +
+            '[UNIMPL bit=4] Unimplemented declaration in "' +
+            FileDisplay(State.Forwards[I].FileIdx) + '": Line ' +
+            IntToStr(State.Forwards[I].Line) + ': ' + State.Forwards[I].Signature + ';');
+      SL.Add('');
+    end
+    else
+    begin
+      SL.Add('No syntax or structural errors detected.');
       SL.Add('');
     end;
-    for I := 0 to High(State.Forwards) do
-      if State.Forwards[I].RequiresImpl and (State.Forwards[I].ImplFileIdx < 0) then
-        SL.Add(GSLocationTag(State.Forwards[I].FileIdx, State.Forwards[I].Line) +
-          '[UNIMPL bit=4] Unimplemented declaration in "' +
-          FileDisplay(State.Forwards[I].FileIdx) + '": Line ' +
-          IntToStr(State.Forwards[I].Line) + ': ' + State.Forwards[I].Signature + ';');
-    SL.Add('');
-  end
-  else
-  begin
-    SL.Add('No syntax or structural errors detected.');
-    SL.Add('');
   end;
 end;
 
-AnyPerFile := Options.ReportOpts.ShowFiles or Options.ReportOpts.ShowTypes or
-              Options.ReportOpts.ShowGlobals or Options.ReportOpts.ShowForwards or
-              Options.ReportOpts.ShowRoutines or Options.ReportOpts.ShowAssigns or
-              Options.ReportOpts.ShowCalls or Options.ReportOpts.ShowVars;
-
-if AnyPerFile and (not Options.GiveBlockSpecified) then
+procedure EmitTextPerFile(SL: TStringList);
+var
+  AnyPerFile, HasContent, HdrPrinted: Boolean;
+  F, T, G, P, R, K, I: Integer;
+  SigStr: string;
 begin
+  AnyPerFile := Options.ReportOpts.ShowFiles or Options.ReportOpts.ShowTypes or
+                Options.ReportOpts.ShowGlobals or Options.ReportOpts.ShowForwards or
+                Options.ReportOpts.ShowRoutines or Options.ReportOpts.ShowAssigns or
+                Options.ReportOpts.ShowCalls or Options.ReportOpts.ShowVars;
+  if not (AnyPerFile and (not Options.GiveBlockSpecified)) then Exit;
   for F := 0 to High(State.Files) do
   begin
     HasContent := Options.ReportOpts.ShowFiles and (Trim(Options.FindPattern) = '');
     if (not HasContent) and Options.ReportOpts.ShowTypes then
       for T := 0 to High(State.Types) do
         if (State.Types[T].FileIdx = F) and StrContainsCI(State.Types[T].Name, Options.FindPattern) and InFindScope(State.Types[T].FileIdx, State.Types[T].StartLine) then
-        begin
-          HasContent := True;
-          Break;
-        end;
+        begin HasContent := True; Break; end;
     if (not HasContent) and Options.ReportOpts.ShowGlobals then
       for G := 0 to High(State.Globals) do
         if (State.Globals[G].FileIdx = F) and StrContainsCI(State.Globals[G].Name, Options.FindPattern) and InFindScope(State.Globals[G].FileIdx, State.Globals[G].Line) then
-        begin
-          HasContent := True;
-          Break;
-        end;
+        begin HasContent := True; Break; end;
     if (not HasContent) and Options.ReportOpts.ShowForwards then
       for P := 0 to High(State.Forwards) do
         if (State.Forwards[P].FileIdx = F) and StrContainsCI(State.Forwards[P].Name, Options.FindPattern) and InFindScope(State.Forwards[P].FileIdx, State.Forwards[P].Line) then
-        begin
-          HasContent := True;
-          Break;
-        end;
+        begin HasContent := True; Break; end;
     if (not HasContent) and (not Options.HideFuncs) and
        (Options.ReportOpts.ShowRoutines or Options.ReportOpts.ShowAssigns or
         Options.ReportOpts.ShowCalls or Options.ReportOpts.ShowVars) then
       for R := 0 to High(State.Routines) do
         if (State.Routines[R].FileIdx = F) and StrContainsCI(State.Routines[R].Name, Options.FindPattern) and InFindScope(State.Routines[R].FileIdx, State.Routines[R].StartLine) then
-        begin
-          HasContent := True;
-          Break;
-        end;
-    if not HasContent then
-      Continue;
+        begin HasContent := True; Break; end;
+    if not HasContent then Continue;
 
     SL.Add('=== File: "' + State.Files[F].DisplayName + '" (' +
       IntToStr(Length(State.Files[F].Lines)) + ' lines) ===');
@@ -5939,11 +6861,7 @@ begin
       for I := 0 to High(State.TreeEdges) do
         if State.TreeEdges[I].ParentFileIdx = F then
         begin
-          if not HdrPrinted then
-          begin
-            SL.Add('  Includes:');
-            HdrPrinted := True;
-          end;
+          if not HdrPrinted then begin SL.Add('  Includes:'); HdrPrinted := True; end;
           SL.Add('    Line ' + IntToStr(State.TreeEdges[I].ParentLine) + ': ' +
             State.TreeEdges[I].EdgeKind + ' ' + State.TreeEdges[I].TargetDisplay + ';');
         end;
@@ -5954,13 +6872,8 @@ begin
       HdrPrinted := False;
       for T := 0 to High(State.Types) do
       begin
-        if (State.Types[T].FileIdx <> F) or (not StrContainsCI(State.Types[T].Name, Options.FindPattern)) or (not InFindScope(State.Types[T].FileIdx, State.Types[T].StartLine)) then
-          Continue;
-        if not HdrPrinted then
-        begin
-          SL.Add('  [Types]');
-          HdrPrinted := True;
-        end;
+        if (State.Types[T].FileIdx <> F) or (not StrContainsCI(State.Types[T].Name, Options.FindPattern)) or (not InFindScope(State.Types[T].FileIdx, State.Types[T].StartLine)) then Continue;
+        if not HdrPrinted then begin SL.Add('  [Types]'); HdrPrinted := True; end;
         if State.Types[T].IsForward then
           SL.Add('    Line ' + IntToStr(State.Types[T].StartLine) + ': ' +
             State.Types[T].Name + ' = ' + State.Types[T].Kind + ' (forward);')
@@ -5995,13 +6908,8 @@ begin
       HdrPrinted := False;
       for G := 0 to High(State.Globals) do
       begin
-        if (State.Globals[G].FileIdx <> F) or (not StrContainsCI(State.Globals[G].Name, Options.FindPattern)) or (not InFindScope(State.Globals[G].FileIdx, State.Globals[G].Line)) then
-          Continue;
-        if not HdrPrinted then
-        begin
-          SL.Add('  [Globals / Constants]');
-          HdrPrinted := True;
-        end;
+        if (State.Globals[G].FileIdx <> F) or (not StrContainsCI(State.Globals[G].Name, Options.FindPattern)) or (not InFindScope(State.Globals[G].FileIdx, State.Globals[G].Line)) then Continue;
+        if not HdrPrinted then begin SL.Add('  [Globals / Constants]'); HdrPrinted := True; end;
         if State.Globals[G].IsConst then
           SL.Add('    Line ' + IntToStr(State.Globals[G].Line) + ': const ' +
             State.Globals[G].Name + ':' + State.Globals[G].Detail + ';')
@@ -6016,13 +6924,8 @@ begin
       HdrPrinted := False;
       for P := 0 to High(State.Forwards) do
       begin
-        if (State.Forwards[P].FileIdx <> F) or (not StrContainsCI(State.Forwards[P].Name, Options.FindPattern)) or (not InFindScope(State.Forwards[P].FileIdx, State.Forwards[P].Line)) then
-          Continue;
-        if not HdrPrinted then
-        begin
-          SL.Add('  [Interface / Forward Declarations]');
-          HdrPrinted := True;
-        end;
+        if (State.Forwards[P].FileIdx <> F) or (not StrContainsCI(State.Forwards[P].Name, Options.FindPattern)) or (not InFindScope(State.Forwards[P].FileIdx, State.Forwards[P].Line)) then Continue;
+        if not HdrPrinted then begin SL.Add('  [Interface / Forward Declarations]'); HdrPrinted := True; end;
         SigStr := '    Line ' + IntToStr(State.Forwards[P].Line) + ': ' + State.Forwards[P].Signature;
         if State.Forwards[P].ImplFileIdx >= 0 then
           SigStr := SigStr + ' -> Implemented at "' +
@@ -6043,13 +6946,8 @@ begin
       HdrPrinted := False;
       for R := 0 to High(State.Routines) do
       begin
-        if (State.Routines[R].FileIdx <> F) or (not StrContainsCI(State.Routines[R].Name, Options.FindPattern)) or (not InFindScope(State.Routines[R].FileIdx, State.Routines[R].StartLine)) then
-          Continue;
-        if not HdrPrinted then
-        begin
-          SL.Add('  [Routines]');
-          HdrPrinted := True;
-        end;
+        if (State.Routines[R].FileIdx <> F) or (not StrContainsCI(State.Routines[R].Name, Options.FindPattern)) or (not InFindScope(State.Routines[R].FileIdx, State.Routines[R].StartLine)) then Continue;
+        if not HdrPrinted then begin SL.Add('  [Routines]'); HdrPrinted := True; end;
         SigStr := '    Line ' + IntToStr(State.Routines[R].StartLine) + ': ' +
           State.Routines[R].Kind + ' ' + State.Routines[R].Name + '(';
         for K := 0 to High(State.Routines[R].Params) do
@@ -6058,8 +6956,7 @@ begin
           SigStr := SigStr + State.Routines[R].Params[K].Name + ':' + State.Routines[R].Params[K].Detail;
         end;
         SigStr := SigStr + ')';
-        if State.Routines[R].ReturnType <> '' then
-          SigStr := SigStr + ':' + State.Routines[R].ReturnType;
+        if State.Routines[R].ReturnType <> '' then SigStr := SigStr + ':' + State.Routines[R].ReturnType;
         SigStr := SigStr + ' - Start: Line ' + IntToStr(State.Routines[R].StartLine) +
           ', End: Line ' + IntToStr(State.Routines[R].EndLine) + ';';
         SL.Add(SigStr);
@@ -6082,13 +6979,11 @@ begin
             EmitUsageListText(SL, State.Routines[R].Locals, F, '        ');
           end;
         end;
-
         if Options.ReportOpts.ShowAssigns and (Length(State.Routines[R].Assigns) > 0) then
         begin
           SL.Add('      assigns:');
           EmitUsageListText(SL, State.Routines[R].Assigns, F, '        ');
         end;
-
         if Options.ReportOpts.ShowCalls then
         begin
           if Length(State.Routines[R].Calls) = 0 then
@@ -6099,7 +6994,6 @@ begin
             EmitUsageListText(SL, State.Routines[R].Calls, F, '        ');
           end;
         end;
-
         if Options.ReportOpts.ShowVars and (not Options.HideVars) then
         begin
           if Length(State.Routines[R].Vars) = 0 then
@@ -6110,7 +7004,6 @@ begin
             EmitUsageListText(SL, State.Routines[R].Vars, F, '        ');
           end;
         end;
-
         if (Trim(Options.ShowRoutineTarget) <> '') and StrContainsCI(State.Routines[R].Name, Options.ShowRoutineTarget) then
           EmitSourceSliceText(SL, F, State.Routines[R].StartLine, State.Routines[R].EndLine, '      ');
       end;
@@ -6118,6 +7011,52 @@ begin
     SL.Add('');
   end;
 end;
+
+function BuildTextReport(ExitCode: Integer): string;
+var
+SL: TStringList;
+  Unimpl: Integer;
+  CacheTag: string;
+
+begin
+SL := TStringList.Create;
+try
+Unimpl := CountUnimplementedDecls;
+if CacheLoaded then
+CacheTag := ' | Cache: hit'
+else
+CacheTag := '';
+
+SL.Add('GSLine paths are the primary statement handles (use -gsline); -glines is deprecated.');
+SL.Add('================================================================');
+SL.Add('FPCTOOLS AUDIT REPORT (fpctools ' + FPCAUDIT_VERSION + ', parser ' + IntToStr(FPCAUDIT_PARSER_VERSION) + ')');
+SL.Add('Files parsed: ' + IntToStr(Length(State.Files)) +
+  ' | Types: ' + IntToStr(Length(State.Types)) +
+  ' | Routines: ' + IntToStr(Length(State.Routines)) +
+  ' | Syntax issues: ' + IntToStr(Length(State.Diags)) +
+  ' | Unimplemented decls: ' + IntToStr(Unimpl) +
+  ' | ExitMask: ' + IntToStr(ExitCode) + CacheTag);
+SL.Add('================================================================');
+SL.Add('');
+
+  EmitTextScopedBlock(SL);
+
+  EmitTextSearch(SL);
+
+  EmitTextCallers(SL);
+  EmitTextOrphans(SL);
+
+
+
+  EmitTextLinesSlice(SL);
+
+  EmitTextFileTree(SL);
+
+  EmitTextBlockTree(SL);
+
+  EmitTextDiagnostics(SL, Unimpl);
+
+  EmitTextPerFile(SL);
 
 Result := SL.Text;
 
@@ -6149,30 +7088,31 @@ end;
 function ParseReportFilter(const Spec: string; var Opts: TReportSections;
 out BadToken: string): Boolean;
 var
-P, NextSep: Integer;
-Item: string;
+  S, Item: string;
+  N: Integer;
 begin
-Result := True;
-BadToken := '';
-if not Options.ReportFilterSet then
-begin
-SetAllReportSections(Opts, False);
-ReportFilterSet := True;
-end;
+  Result := True;
+  BadToken := '';
+  if not ReportFilterSet then
+  begin
+    SetAllReportSections(Opts, False);
+    ReportFilterSet := True;
+  end;
 
-P := 1;
-while P <= Length(Spec) do
-begin
-while (P <= Length(Spec)) and (Spec[P] in [':', ',', ' ', #9]) do
-Inc(P);
-if P > Length(Spec) then
-Break;
-NextSep := P;
-while (NextSep <= Length(Spec)) and not (Spec[NextSep] in [':', ',']) do
-Inc(NextSep);
-Item := LowerCase(Trim(Copy(Spec, P, NextSep - P)));
-P := NextSep + 1;
-
+  S := Strip(Spec, ' ' + #9);
+  while S <> '' do
+  begin
+    N := NextSepPos(S, ',:', 1);
+    if N > 0 then
+    begin
+      Item := LowerAscii(Strip(Copy(S, 1, N - 1), ' ' + #9));
+      S := Strip(Copy(S, N + 1, MaxInt), ' ' + #9);
+    end
+    else
+    begin
+      Item := LowerAscii(S);
+      S := '';
+    end;
 if Item = 'all' then
   SetAllReportSections(Opts, True)
 else if (Item = 'tree') or (Item = 'include-tree') then
@@ -6233,6 +7173,13 @@ begin
   WriteLn(F, '');
   WriteLn(F, 'REPORT / QUERY COMMANDS:');
   WriteLn(F, '  -check                   Diagnostics-only check with bitmask exit code');
+  WriteLn(F, '  -check-project <.lpi|.txt> Check every unit in a Lazarus project or file list');
+  WriteLn(F, '  -batch <plan.txt>        Apply a list of edit command lines atomically (see docs)');
+  WriteLn(F, '  -compile <file>          Run fpc/lazbuild and map compiler lines to GS paths');
+  WriteLn(F, '  -rename <old> <new>      Rename an identifier token across connected files');
+  WriteLn(F, '  -uses-add <unit>         Add a unit to the interface uses clause');
+  WriteLn(F, '  -uses-remove <unit>      Remove a unit from the interface uses clause');
+  WriteLn(F, '  --compiler <cmd>         Override compiler command (%s/%f = source path)');
   WriteLn(F, '  Note: stmt edits support --diff (preview), --dry-run (no write), --verify (parse-check).');
   WriteLn(F, '        Use -stmts first to get statement indices, then edit by index.');
   WriteLn(F, '        Indices are 1-based, in source order, covering block body (unwrapped).');
@@ -6252,17 +7199,17 @@ begin
   WriteLn(F, '  -callers <name>          Show routines calling <name>');
   WriteLn(F, '  -orphans                 List routines potentially unreachable from entry points');
   WriteLn(F, '  -show <name>             Show routine details + numbered source lines');
-  WriteLn(F, '  -lines <file:a-b>        Print numbered source lines from a file');
-  WriteLn(F, '  -search <pattern>        Pascal token match (ignores whitespace/comments/case)');
-  WriteLn(F, '  -read-full <mode> <line> Read full statement/block/line at a line number');
+  WriteLn(F, '  -lines <file:a-b>        Print numbered source lines only (--with-report adds full audit)');
+  WriteLn(F, '  -search <pattern>        Pascal token match; | separates alternatives (clean hits; --with-report adds audit)');
+  WriteLn(F, '  -read-full <mode> <line|GS#|GS path> Read full statement/block/line');
   WriteLn(F, '  -edit-plan <query>       Resolve a block and print an edit plan preview');
-  WriteLn(F, '  -gsline [selector]       List GS statements: none=all, a-b=range, GS# or path=one');
+  WriteLn(F, '  -gsline [selector]       GS statements: none=all, GSa-GSb/GS#/path=one; --full shows source');
   WriteLn(F, '  -gslines <a-b>           Alias for -gsline <a-b> (compatibility)');
   WriteLn(F, '  -decode-gsline <n>       Print the block/statement edit path for GSLine n');
   WriteLn(F, '  -gline-to-gsline <n>     List GSLine(s) covering global line n (alias -gline2gs)');
   WriteLn(F, '  Note: GSLine numbers full statements across all connected files; a physical');
   WriteLn(F, '        line holding several statements shows ordinals like "L 88.1", "L 88.2".');
-  WriteLn(F, '        Statement edits also accept GS<n> as their target.');
+  WriteLn(F, '        Bare GS<n> handles are debug aids; prefer the semantic path above for edits.');
   WriteLn(F, '');
   WriteLn(F, 'EDIT COMMANDS:');
   WriteLn(F, '  -insert <target> <text>       Insert inline text at <target> (before that line)');
@@ -6276,20 +7223,39 @@ begin
   WriteLn(F, '        argument; the -insert-file* forms take a FILE PATH as the last argument.');
   WriteLn(F, '        --before/--after may be used with -insert/-insert-file instead of the');
   WriteLn(F, '        dedicated forms (e.g. -insert-file --after P snippet.txt).');
-  WriteLn(F, '  -replace <target> <text> Replace a block with text');
-  WriteLn(F, '  -replace-file <t> <path> Replace a block with file contents');
+  WriteLn(F, '  -replace-statement <GS path|GS#> [<idx>] <text>  Replace ONE statement');
+  WriteLn(F, '  -replace-block <#id|symbol> <text>  Replace a WHOLE routine/block');
+  WriteLn(F, '    (duplicate names require --implementation or --interface)');
+  WriteLn(F, '  -replace-range <start-end> <text>  Replace an explicit line range');
+  WriteLn(F, '  --file <path>  Read replacement text from a file (works with all three)');
+  WriteLn(F, '  -replace / -replace-file / -stmt-replace  Deprecated aliases (still work)');
   WriteLn(F, '  -delete <target>         Delete a block (#id, start-end, or symbol)');
   WriteLn(F, '  -edit-block <target>     Edit by fragment inside a block (needs --match/--with)');
-  WriteLn(F, '  -edit-global             Edit a unique fragment across all connected files');
+  WriteLn(F, '  -edit-global             Edit a unique TOKEN fragment across connected files');
+  WriteLn(F, '  --match/--with fragments are token-based: use a full token (e.g. a quoted');
+  WriteLn(F, '    string literal) or -replace-fragment with a GS path for part of a line.');
+  WriteLn(F, '  --literal / --no-escapes  Keep \n verbatim in --with / replacement text');
+  WriteLn(F, '    (default: \n becomes a newline; needed when text contains Windows paths)');
   WriteLn(F, '  Editing without line numbers: locate with -gsline / -find / -block-tree;');
-  WriteLn(F, '    whole statement -> -stmt-replace <path> ...; part of a line -> -replace-fragment;');
-  WriteLn(F, '    whole line -> -edit-block ... --match ... --with ...; NEVER grep for line numbers.');
+  WriteLn(F, '    whole statement -> -replace-statement; part of a line -> -replace-fragment;');
+  WriteLn(F, '    whole line -> -replace-range or -edit-block ... --match ... --with ...; NEVER grep for line numbers.');
+  WriteLn(F, '  -verify-scope <target> [--with <text>|--with-file <path>]  Structural check of one block');
+  WriteLn(F, '  -journal list|show <n>|export <n>|tree|clear|trim <n>  Inspect/manage history (clear empties; trim keeps last N)');
+  WriteLn(F, '  -restore <n> / -rewind [n] / -replay [n]  Whole-file undo, rewind to, or replay history');
+WriteLn(F, '  -journal block <target>              Block/target history: edits whose semantic');
+WriteLn(F, '                                         target matches, with exact before/after lines');
+  WriteLn(F, '  -undo-entry <n>  Selective undo if no later overlapping hunks in same file (block-aware)');
+  WriteLn(F, '  --undo / --note <text> / --force  Journal an edit / label it / override hash guard');
+  WriteLn(F, '  -rollback  With -verify: force a journal entry, confirm no write on failure,');
+  WriteLn(F, '             and print the exact -restore <n> command after a successful edit');
   WriteLn(F, '  -replace-fragment <block> <fragment> <text>  Replace only the matched token (keeps rest of line)');
   WriteLn(F, '  -delete-global           Delete a unique fragment across all connected files');
   WriteLn(F, '');
   WriteLn(F, 'STATEMENT COMMANDS:');
   WriteLn(F, '  -stmts <target>          List top-level statements inside a block target');
-  WriteLn(F, '  -stmt-replace <t> <i> <s> Replace statement index i in block t with s');
+  WriteLn(F, '  -replace-statement <t> <i> <s> Replace statement index i in block t with s');
+  WriteLn(F, '  -strays [empty|dup|all]      List cleanup candidates (--in <scope> limits the block)');
+  WriteLn(F, '  -delete-stray [kinds]        Remove those candidates in one journaled edit (use --in)');
   WriteLn(F, '  -stmt-delete <t> <i>     Delete statement index i in block t');
   WriteLn(F, '  -stmt-insert-before <t> <i> <s> Insert text s before statement i in block t');
   WriteLn(F, '  -stmt-insert-after <t> <i> <s>  Insert text s after statement i in block t');
@@ -6342,6 +7308,211 @@ begin
   WriteLn(F, '  0=clean, 1=syntax, 2=structural, 4=unimplemented decls, 8=include errors, 16=warnings');
 end;
 
+{ CLI dispatch table: exact parameter spellings -> command IDs.
+  Centralises name matching so the parse chain compares enum IDs instead of
+  repeating string literals.  Aliases (e.g. -check/--check) share one ID. }
+type
+  TCliCmd = (
+    ccNone,
+    ccHelp, ccUnits, ccOutline, ccCheck, ccCheckProject, ccBatch, ccCompile,
+    ccRename, ccUsesAdd, ccUsesRemove, ccOrphans, ccStrict, ccVersion,
+    ccSchemaVersion, ccHelperTest, ccRead, ccEdit, ccEditPlan, ccEditBlock,
+    ccEditGlobal, ccDeleteGlobal, ccGetBlock, ccVerifyScope, ccStmts,
+    ccJournal, ccRestore, ccUndoEntry, ccRewind, ccReplay, ccStmtReplace,
+    ccStmtDelete, ccStrays, ccDeleteStray, ccStmtInsertBefore, ccStmtInsertAfter,
+    ccDiff, ccFixForward, ccAddForward, ccFixAll, ccDryRun, ccFilter, ccReadFull,
+    ccAddInclude, ccAddBlock, ccOutputRaw, ccBeforeValue, ccAfterValue,
+    ccInsertBefore, ccInsertAfter, ccInsertFile, ccInsertFileBefore,
+    ccInsertFileAfter, ccReplaceFile, ccReplaceBlock, ccReplaceRange,
+    ccCheckForward, ccLazarus, ccDelete, ccReplace, ccReplaceFragment, ccInsert,
+    ccNoUndo, ccUndo, ccRollback, ccImplementation, ccInterface, ccForce,
+    ccLiteral, ccNoEscapes, ccRawLine, ccUseGsNumber, ccVerify, ccOutInsert,
+    ccFormatSarif, ccFormatJson, ccJson, ccNoCache, ccFixIndent, ccClearCache,
+    ccBlockTree, ccNoVars, ccNoFuncs, ccNoBlocks, ccNoAssigns, ccNoCalls,
+    ccNoTypes, ccNoGlobals, ccNoForwards, ccNoFiles, ccNoTree, ccNoBlockTree,
+    ccNoDiag, ccWithReport, ccWithOrigin, ccStandalone, ccGsLine, ccFull, ccWiden
+  );
+  TCliCmdEntry = record
+    Spelling: string;
+    Cmd: TCliCmd;
+  end;
+
+const
+  CliCmdTable: array[0..162] of TCliCmdEntry = (
+    (Spelling: '-h'; Cmd: ccHelp),
+    (Spelling: '--help'; Cmd: ccHelp),
+    (Spelling: '-help'; Cmd: ccHelp),
+    (Spelling: '-?'; Cmd: ccHelp),
+    (Spelling: '--units'; Cmd: ccUnits),
+    (Spelling: '-outline'; Cmd: ccOutline),
+    (Spelling: '--outline'; Cmd: ccOutline),
+    (Spelling: '-check'; Cmd: ccCheck),
+    (Spelling: '--check'; Cmd: ccCheck),
+    (Spelling: '-check-project'; Cmd: ccCheckProject),
+    (Spelling: '--check-project'; Cmd: ccCheckProject),
+    (Spelling: '-batch'; Cmd: ccBatch),
+    (Spelling: '--batch'; Cmd: ccBatch),
+    (Spelling: '-compile'; Cmd: ccCompile),
+    (Spelling: '--compile'; Cmd: ccCompile),
+    (Spelling: '-rename'; Cmd: ccRename),
+    (Spelling: '--rename'; Cmd: ccRename),
+    (Spelling: '-uses-add'; Cmd: ccUsesAdd),
+    (Spelling: '--uses-add'; Cmd: ccUsesAdd),
+    (Spelling: '-uses-remove'; Cmd: ccUsesRemove),
+    (Spelling: '--uses-remove'; Cmd: ccUsesRemove),
+    (Spelling: '-orphans'; Cmd: ccOrphans),
+    (Spelling: '--orphans'; Cmd: ccOrphans),
+    (Spelling: '--strict'; Cmd: ccStrict),
+    (Spelling: '-version'; Cmd: ccVersion),
+    (Spelling: '--version'; Cmd: ccVersion),
+    (Spelling: '-schema-version'; Cmd: ccSchemaVersion),
+    (Spelling: '--schema-version'; Cmd: ccSchemaVersion),
+    (Spelling: '-helper-test'; Cmd: ccHelperTest),
+    (Spelling: '-read'; Cmd: ccRead),
+    (Spelling: '--read'; Cmd: ccRead),
+    (Spelling: '-edit'; Cmd: ccEdit),
+    (Spelling: '--edit'; Cmd: ccEdit),
+    (Spelling: '-edit-plan'; Cmd: ccEditPlan),
+    (Spelling: '--edit-plan'; Cmd: ccEditPlan),
+    (Spelling: '-edit-block'; Cmd: ccEditBlock),
+    (Spelling: '--edit-block'; Cmd: ccEditBlock),
+    (Spelling: '-edit-global'; Cmd: ccEditGlobal),
+    (Spelling: '--edit-global'; Cmd: ccEditGlobal),
+    (Spelling: '-delete-global'; Cmd: ccDeleteGlobal),
+    (Spelling: '--delete-global'; Cmd: ccDeleteGlobal),
+    (Spelling: '-get-block'; Cmd: ccGetBlock),
+    (Spelling: '--get-block'; Cmd: ccGetBlock),
+    (Spelling: '-verify-scope'; Cmd: ccVerifyScope),
+    (Spelling: '--verify-scope'; Cmd: ccVerifyScope),
+    (Spelling: '-stmts'; Cmd: ccStmts),
+    (Spelling: '--stmts'; Cmd: ccStmts),
+    (Spelling: '-list-stmts'; Cmd: ccStmts),
+    (Spelling: '--list-stmts'; Cmd: ccStmts),
+    (Spelling: '-journal'; Cmd: ccJournal),
+    (Spelling: '--journal'; Cmd: ccJournal),
+    (Spelling: '-restore'; Cmd: ccRestore),
+    (Spelling: '--restore'; Cmd: ccRestore),
+    (Spelling: '-undo-entry'; Cmd: ccUndoEntry),
+    (Spelling: '--undo-entry'; Cmd: ccUndoEntry),
+    (Spelling: '-rewind'; Cmd: ccRewind),
+    (Spelling: '--rewind'; Cmd: ccRewind),
+    (Spelling: '-replay'; Cmd: ccReplay),
+    (Spelling: '--replay'; Cmd: ccReplay),
+    (Spelling: '-stmt-replace'; Cmd: ccStmtReplace),
+    (Spelling: '--stmt-replace'; Cmd: ccStmtReplace),
+    (Spelling: '-replace-statement'; Cmd: ccStmtReplace),
+    (Spelling: '--replace-statement'; Cmd: ccStmtReplace),
+    (Spelling: '-stmt-delete'; Cmd: ccStmtDelete),
+    (Spelling: '--stmt-delete'; Cmd: ccStmtDelete),
+    (Spelling: '-strays'; Cmd: ccStrays),
+    (Spelling: '--strays'; Cmd: ccStrays),
+    (Spelling: '-delete-stray'; Cmd: ccDeleteStray),
+    (Spelling: '--delete-stray'; Cmd: ccDeleteStray),
+    (Spelling: '-stmt-insert-before'; Cmd: ccStmtInsertBefore),
+    (Spelling: '--stmt-insert-before'; Cmd: ccStmtInsertBefore),
+    (Spelling: '-stmt-insert-after'; Cmd: ccStmtInsertAfter),
+    (Spelling: '--stmt-insert-after'; Cmd: ccStmtInsertAfter),
+    (Spelling: '--diff'; Cmd: ccDiff),
+    (Spelling: '-fix-forward'; Cmd: ccFixForward),
+    (Spelling: '--fix-forward'; Cmd: ccFixForward),
+    (Spelling: '--add-forward'; Cmd: ccAddForward),
+    (Spelling: '-fix-all'; Cmd: ccFixAll),
+    (Spelling: '--fix-all'; Cmd: ccFixAll),
+    (Spelling: '--dry-run'; Cmd: ccDryRun),
+    (Spelling: '--before'; Cmd: ccBeforeValue),
+    (Spelling: '--after'; Cmd: ccAfterValue),
+    (Spelling: '-filter'; Cmd: ccFilter),
+    (Spelling: '--filter'; Cmd: ccFilter),
+    (Spelling: '-read-full'; Cmd: ccReadFull),
+    (Spelling: '--read-full'; Cmd: ccReadFull),
+    (Spelling: '--add-include'; Cmd: ccAddInclude),
+    (Spelling: '--add-block'; Cmd: ccAddBlock),
+    (Spelling: '--output-raw'; Cmd: ccOutputRaw),
+    (Spelling: '-insert-before'; Cmd: ccInsertBefore),
+    (Spelling: '--insert-before'; Cmd: ccInsertBefore),
+    (Spelling: '-insert-after'; Cmd: ccInsertAfter),
+    (Spelling: '--insert-after'; Cmd: ccInsertAfter),
+    (Spelling: '-insert-file'; Cmd: ccInsertFile),
+    (Spelling: '--insert-file'; Cmd: ccInsertFile),
+    (Spelling: '-insert-file-before'; Cmd: ccInsertFileBefore),
+    (Spelling: '--insert-file-before'; Cmd: ccInsertFileBefore),
+    (Spelling: '-insert-file-after'; Cmd: ccInsertFileAfter),
+    (Spelling: '--insert-file-after'; Cmd: ccInsertFileAfter),
+    (Spelling: '-replace-file'; Cmd: ccReplaceFile),
+    (Spelling: '--replace-file'; Cmd: ccReplaceFile),
+    (Spelling: '-replace-block'; Cmd: ccReplaceBlock),
+    (Spelling: '--replace-block'; Cmd: ccReplaceBlock),
+    (Spelling: '-replace-range'; Cmd: ccReplaceRange),
+    (Spelling: '--replace-range'; Cmd: ccReplaceRange),
+    (Spelling: '-check-forward'; Cmd: ccCheckForward),
+    (Spelling: '--check-forward'; Cmd: ccCheckForward),
+    (Spelling: '--lazarus'; Cmd: ccLazarus),
+    (Spelling: '-Fl'; Cmd: ccLazarus),
+    (Spelling: '-delete'; Cmd: ccDelete),
+    (Spelling: '--delete'; Cmd: ccDelete),
+    (Spelling: '-replace'; Cmd: ccReplace),
+    (Spelling: '--replace'; Cmd: ccReplace),
+    (Spelling: '-replace-fragment'; Cmd: ccReplaceFragment),
+    (Spelling: '--replace-fragment'; Cmd: ccReplaceFragment),
+    (Spelling: '-insert'; Cmd: ccInsert),
+    (Spelling: '--insert'; Cmd: ccInsert),
+    (Spelling: '--no-undo'; Cmd: ccNoUndo),
+    (Spelling: '--undo'; Cmd: ccUndo),
+    (Spelling: '-rollback'; Cmd: ccRollback),
+    (Spelling: '--rollback'; Cmd: ccRollback),
+    (Spelling: '--implementation'; Cmd: ccImplementation),
+    (Spelling: '--interface'; Cmd: ccInterface),
+    (Spelling: '--force'; Cmd: ccForce),
+    (Spelling: '--literal'; Cmd: ccLiteral),
+    (Spelling: '--no-escapes'; Cmd: ccNoEscapes),
+    (Spelling: '--raw-line'; Cmd: ccRawLine),
+    (Spelling: '--use-gs-number'; Cmd: ccUseGsNumber),
+    (Spelling: '--verify'; Cmd: ccVerify),
+    (Spelling: '--outinsert'; Cmd: ccOutInsert),
+    (Spelling: '-outinsert'; Cmd: ccOutInsert),
+    (Spelling: '--format:sarif'; Cmd: ccFormatSarif),
+    (Spelling: '--format:json'; Cmd: ccFormatJson),
+    (Spelling: '--json'; Cmd: ccJson),
+    (Spelling: '--no-cache'; Cmd: ccNoCache),
+    (Spelling: '--fix-indent'; Cmd: ccFixIndent),
+    (Spelling: '--clear-cache'; Cmd: ccClearCache),
+    (Spelling: '-block-tree'; Cmd: ccBlockTree),
+    (Spelling: '--block-tree'; Cmd: ccBlockTree),
+    (Spelling: '-logic-tree'; Cmd: ccBlockTree),
+    (Spelling: '--logic-tree'; Cmd: ccBlockTree),
+    (Spelling: '--no-vars'; Cmd: ccNoVars),
+    (Spelling: '--no-funcs'; Cmd: ccNoFuncs),
+    (Spelling: '--no-routines'; Cmd: ccNoFuncs),
+    (Spelling: '--no-blocks'; Cmd: ccNoBlocks),
+    (Spelling: '--no-assigns'; Cmd: ccNoAssigns),
+    (Spelling: '--no-calls'; Cmd: ccNoCalls),
+    (Spelling: '--no-types'; Cmd: ccNoTypes),
+    (Spelling: '--no-globals'; Cmd: ccNoGlobals),
+    (Spelling: '--no-forwards'; Cmd: ccNoForwards),
+    (Spelling: '--no-files'; Cmd: ccNoFiles),
+    (Spelling: '--no-tree'; Cmd: ccNoTree),
+    (Spelling: '--no-block-tree'; Cmd: ccNoBlockTree),
+    (Spelling: '--no-diag'; Cmd: ccNoDiag),
+    (Spelling: '--with-report'; Cmd: ccWithReport),
+    (Spelling: '--with-origin'; Cmd: ccWithOrigin),
+    (Spelling: '--standalone'; Cmd: ccStandalone),
+    (Spelling: '--gsline'; Cmd: ccGsLine),
+    (Spelling: '-gsline'; Cmd: ccGsLine),
+    (Spelling: '--full'; Cmd: ccFull),
+    (Spelling: '--widen'; Cmd: ccWiden),
+    (Spelling: '--back-block'; Cmd: ccWiden),
+    (Spelling: '--parent-block'; Cmd: ccWiden)
+  );
+
+function CliCmdOf(const Param: string): TCliCmd;
+var I: Integer;
+begin
+  Result := ccNone;
+  for I := Low(CliCmdTable) to High(CliCmdTable) do
+    if Param = CliCmdTable[I].Spelling then
+      Exit(CliCmdTable[I].Cmd);
+end;
+
 function TryParseCliValueOpt(const Param, OptName: string;
   var ArgIdx: Integer; var OutVal: string): Boolean;
 
@@ -6360,20 +7531,18 @@ function TryParseCliValueOpt(const Param, OptName: string;
   begin
     if P = N then Exit(True);
     Suf := OptSuffix(N);
-    Result := (P = '--' + Suf) or (P = '-' + Suf) or (P = '/' + Suf);
+  Result := (P = '--' + Suf) or (P = '-' + Suf);
   end;
 
   function PrefixMatch(const P, N: string; out Val: string): Boolean;
-  var Suf, Pre1, Pre2, Pre3: string;
+  var Suf, Pre1, Pre2: string;
   begin
     Result := False; Val := '';
     Suf := OptSuffix(N);
     Pre1 := '--' + Suf + '=';
     Pre2 := '-' + Suf + '=';
-    Pre3 := '/' + Suf + '=';
     if Copy(P, 1, Length(Pre1)) = Pre1 then begin Val := Copy(P, Length(Pre1)+1, MaxInt); Exit(True); end;
     if Copy(P, 1, Length(Pre2)) = Pre2 then begin Val := Copy(P, Length(Pre2)+1, MaxInt); Exit(True); end;
-    if Copy(P, 1, Length(Pre3)) = Pre3 then begin Val := Copy(P, Length(Pre3)+1, MaxInt); Exit(True); end;
   end;
 
 
@@ -6388,8 +7557,7 @@ begin
       OutVal := ParamStr(ArgIdx);
       Exit(True);
     end;
-    WriteLn(ErrOutput, 'Missing value for option: ', OptName);
-    Halt(1);
+    ErrHalt('Missing value for option: ' + OptName);
   end;
   if PrefixMatch(Param, OptName, V) then
   begin
@@ -6403,7 +7571,7 @@ begin
   N := LowerCase(Name);
   if (Length(N) >= 2) and (N[1] = '-') and (N[2] = '-') then N := Copy(N, 3, MaxInt)
   else if (Length(N) >= 1) and ((N[1] = '-') or (N[1] = '/')) then N := Copy(N, 2, MaxInt);
-  Result := (Param = '--' + N) or (Param = '-' + N) or (Param = '/' + N);
+  Result := (Param = '--' + N) or (Param = '-' + N);
 end;
 
 
@@ -6412,20 +7580,12 @@ end;
 function ExtractRoutineName(const Line: string): string;
 var
   S: string;
-  P: Integer;
 begin
   Result := '';
-  S := Trim(Line);
-  if (Copy(S, 1, 8) = 'function') then
-    S := Trim(Copy(S, 9, MaxInt))
-  else if (Copy(S, 1, 9) = 'procedure') then
-    S := Trim(Copy(S, 10, MaxInt))
-  else
-    Exit;
-  P := 1;
-  while (P <= Length(S)) and (S[P] in ['A'..'Z','a'..'z','0'..'9','_','.']) do
-    Inc(P);
-  Result := Copy(S, 1, P - 1);
+  S := Strip(Line, ' ' + #9);
+  if MatchWordIndex(GetNext(S, ' ('), 'function,procedure') = 0 then Exit;
+  S := GetAfter(S, ' (');
+  Result := GetNext(S, ' (;:=');
 end;
 
 { Extract full signature (without 'forward;') from a routine declaration line }
@@ -6452,7 +7612,7 @@ begin
   for I := 0 to High(State.Files[FIdx].Lines) do
   begin
     L := Trim(State.Files[FIdx].Lines[I]);
-    if (Copy(L, 1, 8) = 'function') or (Copy(L, 1, 9) = 'procedure') then
+    if (MatchWordIndex(GetNext(L, ' ('), 'function,procedure') > 0) then
       if Pos('forward;', LowerCase(L)) > 0 then
       begin
         SetLength(Result, Length(Result) + 1);
@@ -6478,7 +7638,7 @@ begin
   for I := 0 to High(State.Files[FIdx].Lines) do
   begin
     L := Trim(State.Files[FIdx].Lines[I]);
-    if (Copy(L, 1, 8) = 'function') or (Copy(L, 1, 9) = 'procedure') then
+    if (MatchWordIndex(GetNext(L, ' ('), 'function,procedure') > 0) then
       if Pos('forward;', LowerCase(L)) = 0 then
       begin
         SetLength(Result, Length(Result) + 1);
@@ -6595,8 +7755,8 @@ begin
   OldStart := P - 3 + 1;
   if OldStart < 1 then OldStart := 1;
   NewStart := OldStart;
-  OldCount := (SA - P + 1) + 6;
-  NewCount := (SB - P + 1) + 6;
+  OldCount := (P - OldStart + 1) + MaxIntVal(0, SA - P + 1) + Min(3, Length(A) - 1 - SA);
+  NewCount := (P - NewStart + 1) + MaxIntVal(0, SB - P + 1) + Min(3, Length(B) - 1 - SB);
   if OldCount < 1 then OldCount := 1;
   if NewCount < 1 then NewCount := 1;
   WriteLn(Output, Format('@@ -%d,%d +%d,%d @@', [OldStart, OldCount, NewStart, NewCount]));
@@ -6640,8 +7800,9 @@ begin
     SL.Add('  "version": "2.1.0",');
     SL.Add('  "runs": [{');
     SL.Add('    "tool": { "driver": { "name": "fpctools", "version": "' + FPCAUDIT_VERSION + '" } },');
-    SL.Add('    "results": [');
-    for I := 0 to High(State.Diags) do
+SL.Add('    "results": [');
+  if (not Options.ReportFilterSet) or Options.ReportOpts.ShowDiag then
+  for I := 0 to High(State.Diags) do
     begin
       case State.Diags[I].CategoryBit of
         EXIT_BIT_WARNING: Lvl := 'warning';
@@ -6651,11 +7812,11 @@ begin
       end;
       if I > 0 then SL.Add(',');
       SL.Add('      {');
-      SL.Add('        "ruleId": "FPC" + IntToStr(State.Diags[I].CategoryBit) + '',');
+      SL.Add('        "ruleId": "FPC' + IntToStr(State.Diags[I].CategoryBit) + '",');
       SL.Add('        "level": "' + Lvl + '",');
       SL.Add('        "message": { "text": "' + JsonEscape(State.Diags[I].Message) + '" },');
       SL.Add('        "locations": [{ "physicalLocation": {');
-      SL.Add('          "artifactLocation": { "uri": "' + JsonEscape(FileDisplay(State.Diags[I].FileIdx)) + '" },');
+SL.Add('          "artifactLocation": { "uri": "' + JsonEscape(SarifUri(FileDisplay(State.Diags[I].FileIdx))) + '" },');
       SL.Add('          "region": { "startLine": ' + IntToStr(State.Diags[I].Line) +
         ', "startColumn": ' + IntToStr(State.Diags[I].Col) + ' }');
       SL.Add('        } }]');
@@ -6675,18 +7836,27 @@ end;
 function BuildEditedLines(const Lines: TStringArray; StartLn, EndLn: Integer;
   RemoveRange, DoReplace: Boolean; const ReplaceText: string): TStringArray;
 var
-  I: Integer;
+  I, J: Integer;
+  RepLines: TStringArray;
 begin
   Result := nil;
+  if DoReplace and (Pos(LineEnding, ReplaceText) > 0) then
+    SplitSourceLines(ReplaceText, RepLines)
+  else
+  begin
+    SetLength(RepLines, 1);
+    RepLines[0] := ReplaceText;
+  end;
   for I := 0 to High(Lines) do
   begin
     if RemoveRange and (I + 1 >= StartLn) and (I + 1 <= EndLn) then
     begin
       if DoReplace and (I + 1 = StartLn) then
-      begin
-        SetLength(Result, Length(Result) + 1);
-        Result[High(Result)] := ReplaceText;
-      end;
+        for J := 0 to High(RepLines) do
+        begin
+          SetLength(Result, Length(Result) + 1);
+          Result[High(Result)] := RepLines[J];
+        end;
       Continue;
     end;
     SetLength(Result, Length(Result) + 1);
@@ -6824,30 +7994,7 @@ end;
 { Expand a target line to full statement boundaries using the token stream.
   Walks back over if/while/for/case prefixes and forward over begin/end blocks. }
 { Return True if a line contains only a comment (no code tokens) in a file }
-function IsCommentOnlyLine(FIdx, LineNum: Integer): Boolean;
-var
-  I: Integer;
-  HasCode: Boolean;
-begin
-  Result := False;
-  if (FIdx < 0) or (FIdx >= Length(State.Files)) then Exit;
-  { check if any code token is on this line }
-  HasCode := False;
-  for I := 0 to High(State.Files[FIdx].Tokens) do
-    if State.Files[FIdx].Tokens[I].Line = LineNum then
-    begin
-      HasCode := True;
-      Break;
-    end;
-  if HasCode then Exit;
-  { check if there's a comment starting on this line }
-  for I := 0 to High(State.Files[FIdx].Comments) do
-    if State.Files[FIdx].Comments[I].Line = LineNum then
-    begin
-      Result := True;
-      Exit;
-    end;
-end;
+
 { Build a merged token array: tokens of FIdx with included files' tokens
   spliced in right after the line containing each include directive. }
 procedure BuildMergedTokens(FIdx: Integer; var MT: TMergedTokenArray; Depth: Integer);
@@ -6889,12 +8036,24 @@ end;
   Uses raw file tokens and a forward scan that respects nested begin/end/case/
   try/repeat blocks, parens/brackets, and statement terminators. Intended for
   block-anchored statement indexing/editing (MVP). }
+function FirstTokenAtOrAfterLine(const Toks: TRawTokenArray; Line: Integer): Integer;
+var Lo, Hi, Mid: Integer;
+begin
+  Lo := 0; Hi := Length(Toks);
+  while Lo < Hi do
+  begin
+    Mid := (Lo + Hi) div 2;
+    if Toks[Mid].Line < Line then Lo := Mid + 1 else Hi := Mid;
+  end;
+  Result := Lo;
+end;
+
 procedure CollectStatementsInRange(FileIdx, RangeStart, RangeEnd: Integer;
   var Spans: TStmtSpanArray);
 var
   Toks: TRawTokenArray;
   I, N, StmtStart, StmtEnd, Cur, Depth, BlkDepth: Integer;
-  L: string;
+
   InBody: Boolean;
 
   procedure AddSpan(AStart, AEnd: Integer);
@@ -6913,13 +8072,13 @@ var
     Spans[N] := S;
   end;
 
-  function IsBlockOpen(const S: string): Boolean;
+  function IsBlockOpen(KwID: Integer): Boolean;
   begin
-    Result := (S = 'begin') or (S = 'case') or (S = 'try') or (S = 'repeat') or (S = 'asm');
+    Result := (KwID >= KW_BEGIN) and (KwID <= KW_ASM);
   end;
-  function IsBlockClose(const S: string): Boolean;
+  function IsBlockClose(KwID: Integer): Boolean;
   begin
-    Result := (S = 'end') or (S = 'until');
+    Result := (KwID = KW_END) or (KwID = KW_UNTIL);
   end;
 
 begin
@@ -6931,11 +8090,11 @@ begin
 
   { Find first token at or after RangeStart }
   I := 0;
-  while (I < Length(Toks)) and (Toks[I].Line < RangeStart) do Inc(I);
+  I := FirstTokenAtOrAfterLine(Toks, RangeStart);
 
   { If range starts at a begin, step inside it for top-level body statements }
   InBody := False;
-  if (I < Length(Toks)) and (Toks[I].Line <= RangeEnd) and (LowerCase(Toks[I].Text) = 'begin') then
+  if (I < Length(Toks)) and (Toks[I].Line <= RangeEnd) and (Toks[I].KwID = KW_BEGIN) then
   begin
     InBody := True;
     Inc(I);
@@ -6944,12 +8103,12 @@ begin
   while I < Length(Toks) do
   begin
     if Toks[I].Line > RangeEnd then Break;
-    L := LowerCase(Toks[I].Text);
+
 
     { Skip separators/noise at top level }
     if Toks[I].Kind = tkDirective then begin Inc(I); Continue; end;
     if (Toks[I].Text = ';') then begin Inc(I); Continue; end;
-    if IsBlockClose(L) then
+    if IsBlockClose(Toks[I].KwID) then
     begin
       if InBody then Break; { end of our begin..end range }
       Inc(I);
@@ -6964,7 +8123,7 @@ begin
     while Cur < Length(Toks) do
     begin
       if Toks[Cur].Line > RangeEnd then begin StmtEnd := Cur - 1; Break; end;
-      L := LowerCase(Toks[Cur].Text);
+
       StmtEnd := Cur;
       if (Depth = 0) and (Toks[Cur].Kind = tkDirective) then
       begin StmtEnd := Cur - 1; Break; end;
@@ -6973,8 +8132,8 @@ begin
       else if (Toks[Cur].Text = ')') or (Toks[Cur].Text = ']') then begin if Depth > 0 then Dec(Depth); end
       else if Depth = 0 then
       begin
-        if IsBlockOpen(L) then Inc(BlkDepth)
-        else if IsBlockClose(L) then
+        if IsBlockOpen(Toks[Cur].KwID) then Inc(BlkDepth)
+        else if IsBlockClose(Toks[Cur].KwID) then
         begin
           if BlkDepth > 0 then Dec(BlkDepth)
           else begin
@@ -6998,7 +8157,7 @@ begin
 
     if Cur <= I then Inc(Cur);
     I := Cur;
-    if (I < Length(Toks)) and IsBlockClose(LowerCase(Toks[I].Text)) and InBody and (BlkDepth <= 0) then
+    if (I < Length(Toks)) and IsBlockClose(Toks[I].KwID) and InBody and (BlkDepth <= 0) then
       Break;
   end;
 end;
@@ -7032,7 +8191,6 @@ end;
 function SplitDrillPath(const Path: string; out Components: TStringArray): Integer;
 var
   I, Start: Integer;
-  C: Char;
 begin
   SetLength(Components, 0);
   if Trim(Path) = '' then Exit(0);
@@ -7277,15 +8435,13 @@ begin
   begin
     if not ResolveDrillPath(Target, S, FIdx, SLine, ELine) then
     begin
-      WriteLn(ErrOutput, 'Drill-down target not found: ', Target);
-      Halt(1);
+      ErrHalt('Drill-down target not found: ' + Target);
     end;
     BIdx := -1; { no single block for drill-down }
   end
   else if not ResolveBlockForStmts(Target, BIdx, FIdx, SLine, ELine) then
   begin
-    WriteLn(ErrOutput, 'Statement list target not found: ', Target);
-    Halt(1);
+    ErrHalt('Statement list target not found: ' + Target);
   end;
 
 
@@ -7295,19 +8451,20 @@ begin
     CollectBodyStatements(FIdx, SLine, ELine, Spans);
   if Options.JsonMode then
   begin
-    WriteLn('{"block":"', Target, '","block_id":', State.LogicBlocks[BIdx].Id,
-      ',"file":"', FileDisplay(FIdx), '","range":{"start":', SLine, ',"end":', ELine, '}',
+    Write('{"block":"', JsonEscape(Target), '"');
+    if BIdx >= 0 then
+      Write(',"block_id":', State.LogicBlocks[BIdx].Id);
+    Write(',"file":"', JsonEscape(FileDisplay(FIdx)),
+      '","range":{"start":', SLine, ',"end":', ELine, '}',
       ',"count":', Length(Spans), ',"statements":[');
     for I := 0 to High(Spans) do
     begin
-      Write('  {"index":', I + 1, ',"file":"', FileDisplay(Spans[I].FileIdx),
-        '","start_line":', Spans[I].StartLine, ',"start_col":', Spans[I].StartCol,
-        ',"end_line":', Spans[I].EndLine, ',"end_col":', Spans[I].EndCol, ',"text":"');
       Preview := Trim(GetLineRaw(Spans[I].FileIdx, Spans[I].StartLine));
-      Preview := StringReplace(Preview, '"', '\"', [rfReplaceAll]);
-      Preview := StringReplace(Preview, '\', '\\', [rfReplaceAll]);
-      Write(Preview);
-      if I < High(Spans) then WriteLn('"},') else WriteLn('"}');
+      Write('{"index":', I + 1, ',"file":"', JsonEscape(FileDisplay(Spans[I].FileIdx)),
+        '","start_line":', Spans[I].StartLine, ',"start_col":', Spans[I].StartCol,
+        ',"end_line":', Spans[I].EndLine, ',"end_col":', Spans[I].EndCol,
+        ',"text":"', JsonEscape(Preview), '"}');
+      if I < High(Spans) then Write(',') else Write('');
     end;
     WriteLn(']}');
   end
@@ -7332,30 +8489,87 @@ begin
 end;
 
 
+{ Quick lexical check of a replacement statement before it is written. }
+function QuickStatementCheck(const Text: string; out Msg: string): Boolean;
+var
+  Toks: TRawTokenArray;
+  I, Depth: Integer;
+  L: string;
+begin
+  Result := False;
+  Msg := '';
+  if Trim(Text) = '' then begin Msg := 'empty statement'; Exit; end;
+  Toks := LexPascalSource(Text);
+  for I := 0 to High(Toks) do
+    if Toks[I].Kind = tkLexError then
+    begin Msg := Toks[I].Text; Exit; end;
+  Depth := 0;
+  for I := 0 to High(Toks) do
+  begin
+    L := Toks[I].Lower;
+    if (Toks[I].Text = '(') or (Toks[I].Text = '[') then Inc(Depth)
+    else if (Toks[I].Text = ')') or (Toks[I].Text = ']') then
+    begin
+      Dec(Depth);
+      if Depth < 0 then begin Msg := 'unbalanced bracket'; Exit; end;
+    end
+    else if MatchWordIndex(L, BLOCK_OPEN_WORDS) > 0 then Inc(Depth)
+    else if MatchWordIndex(L, BLOCK_CLOSE_WORDS) > 0 then Dec(Depth);
+  end;
+  if Depth <> 0 then begin Msg := 'unbalanced begin/end or bracket'; Exit; end;
+  Result := True;
+end;
+
+procedure ApplyEditToFile(const AOutPath: string; ABefore, AAfter: TStringArray; ALexOnly: Boolean); forward;
+const
+  TAG_ERROR = '[ERROR] ';
+  TAG_WARNING = '[WARNING] ';
+  TAG_ADVICE = '[ADVICE] ';
+  TAG_DEPRECATED = '[DEPRECATED] ';
+  TAG_TARGET = '[TARGET] ';
+  TAG_VERIFY = '[VERIFY] ';
+  TAG_UNDO_HINT = '[UNDO][HINT] ';
+function ApplyReplacementEscapes(const S: string): string;
+var P: Integer;
+begin
+  if LiteralReplaceText then Exit(S);
+  { Warn before a Windows path such as \newroot becomes a newline. }
+  if (Pos(':\', S) > 0) or (Copy(S, 1, 2) = '\\') then
+  begin
+    P := Pos('\n', S);
+    if (P > 0) and (P < Length(S)) and
+       (S[P + 1] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
+      WriteLn(ErrOutput, TAG_WARNING + '"\n" inside a Windows path is treated as a newline;',
+        ' use --literal to keep replacement text verbatim');
+  end;
+  Result := StringReplace(S, '\n', LineEnding, [rfReplaceAll]);
+end;
+
 procedure ResolveStmtEdit(const Target, Action, Text: string; Index1: Integer);
 var
-  BIdx, FIdx, SLine, ELine: Integer;
+  BIdx, FIdx, SLine, ELine, I, K: Integer;
   Spans: TStmtSpanArray;
+  SrcLine, T, Head, Tail, CheckMsg: string;
+  LineSpan: Boolean;
+  HadSemi: Boolean;
   S: TStmtSpan;
+  SortedSpan: TStmtSpan;
   InsLine: Integer;
 begin
+  BIdx := -1;
+  FromSemanticTarget := True;
   if Index1 < 1 then
-  begin
-    WriteLn(ErrOutput, 'Statement index must be >= 1');
-    Halt(1);
-  end;
+  ErrHalt('Statement index must be >= 1');
   if Pos('/', Target) > 0 then
   begin
     if not ResolveDrillPath(Target, S, FIdx, SLine, ELine) then
     begin
-      WriteLn(ErrOutput, 'Drill-down target not found: ', Target);
-      Halt(1);
+      ErrHalt('Drill-down target not found: ' + Target);
     end;
   end
   else if not ResolveBlockForStmts(Target, BIdx, FIdx, SLine, ELine) then
   begin
-    WriteLn(ErrOutput, 'Statement edit target not found: ', Target);
-    Halt(1);
+    ErrHalt('Statement edit target not found: ' + Target);
   end;
 
 
@@ -7363,20 +8577,88 @@ begin
     CollectGlobalBlockSpans(State.LogicBlocks[BIdx], Spans)
   else
     CollectBodyStatements(FIdx, SLine, ELine, Spans);
+  { GS paths index statements in source order (see BuildGlobalStmtMap).
+    Sort here too so #id/idx and GS targets resolve to the same span. }
+  if Length(Spans) > 1 then
+    for I := 1 to High(Spans) do
+  begin
+      SortedSpan := Spans[I];
+      K := I - 1;
+      while (K >= 0) and
+        ((Spans[K].StartLine > SortedSpan.StartLine) or
+         ((Spans[K].StartLine = SortedSpan.StartLine) and
+          (Spans[K].StartCol > SortedSpan.StartCol))) do
+      begin
+        Spans[K + 1] := Spans[K];
+        Dec(K);
+      end;
+      Spans[K + 1] := SortedSpan;
+    end;
   if (Index1 < 1) or (Index1 > Length(Spans)) then
   begin
-    WriteLn(ErrOutput, 'Statement index out of range: ', Index1, ' (count=', Length(Spans), ')');
-    Halt(1);
+    ErrHalt('Statement index out of range: ' + IntToStr(Index1) + ' (count=' + IntToStr(Length(Spans)) + ')');
   end;
   S := Spans[Index1 - 1];
-  EditFileIdx := S.FileIdx;
-  DoDelete := False; DoReplace := False; DoInsert := False;
-  ReplaceText := StringReplace(Text, '\n', LineEnding, [rfReplaceAll]);
-  SuppressLineWarn := True;
-  if Action = 'delete' then
+  LastEditStart := S.StartLine;
+  LastEditEnd := S.EndLine;
+  Head := ''; Tail := ''; LineSpan := False;
+  if (S.StartLine = S.EndLine) and (S.FileIdx >= 0) and
+     (S.EndLine <= Length(State.Files[S.FileIdx].Lines)) then
   begin
-    DoDelete := True;
-    DeleteTarget := IntToStr(S.StartLine) + '-' + IntToStr(S.EndLine);
+    SrcLine := State.Files[S.FileIdx].Lines[S.EndLine - 1];
+    if S.EndCol <= Length(SrcLine) + 1 then
+    begin
+      Head := Copy(SrcLine, 1, S.StartCol - 1);
+      Tail := Copy(SrcLine, S.EndCol, MaxInt);
+      LineSpan := (Head <> '') or (Tail <> '');
+    end;
+  end;
+  EditFileIdx := S.FileIdx;
+
+  ReplaceText := ApplyReplacementEscapes(Text);
+  if LooksLikeFlagText(ReplaceText) then
+  begin
+    WriteLn(ErrOutput, 'Replacement text looks like a flag ("', Trim(ReplaceText),
+      '"). Supply an explicit statement index or quote your text.');
+    Halt(1);
+  end;
+  { Pascal terminates statements with ';' — CRLF/whitespace are not terminators.
+    If the original statement carried ';', ensure the replacement does too. }
+  if (Action <> 'delete') and not ((Action = 'replace') and (Trim(ReplaceText) = '')) then
+  begin
+    SrcLine := '';
+    if (S.FileIdx >= 0) and (S.EndLine >= 1) and
+       (S.EndLine <= Length(State.Files[S.FileIdx].Lines)) then
+      SrcLine := State.Files[S.FileIdx].Lines[S.EndLine - 1];
+    T := Trim(ReplaceText);
+    if T <> '' then
+    begin
+      HadSemi := (S.EndCol >= 2) and (S.EndCol <= Length(SrcLine) + 1) and
+                 (SrcLine[S.EndCol - 1] = ';');
+      if HadSemi and (T[Length(T)] <> ';') then
+        ReplaceText := ReplaceText + ';';
+    end;
+    if not QuickStatementCheck(ReplaceText, CheckMsg) then
+    begin
+      ErrHalt('Statement check failed: ' + CheckMsg);
+    end;
+    if (Action = 'replace') and LineSpan then
+      ReplaceText := Head + ReplaceText + Tail;
+  end;
+  SuppressLineWarn := True;
+  if (Action = 'delete') or ((Action = 'replace') and (Trim(ReplaceText) = '')) then
+  begin
+    if LineSpan then
+    begin
+      DoReplace := True;
+      ReplaceTarget := IntToStr(S.StartLine) + '-' + IntToStr(S.EndLine);
+      ReplaceText := Head + Tail;
+    end
+    else
+    begin
+      DoDelete := True;
+      DeleteTarget := IntToStr(S.StartLine) + '-' + IntToStr(S.EndLine);
+    end;
   end
   else if Action = 'replace' then
   begin
@@ -7401,8 +8683,7 @@ begin
   end
   else
   begin
-    WriteLn(ErrOutput, 'Unknown statement edit action: ', Action);
-    Halt(1);
+    ErrHalt('Unknown statement edit action: ' + Action);
   end;
   { sync globals -> Options (LoadAppOptions ran earlier) }
   Options.DoDelete := DoDelete;
@@ -7494,103 +8775,7 @@ begin
   StartLn := MT[StartTok].Line; StartFile := MT[StartTok].FileIdx;
   EndLn := MT[EndTok].Line; EndFile := MT[EndTok].FileIdx;
 end;
-procedure ExpandStatementRange(FIdx, LineNum: Integer; out StartLn, EndLn: Integer);
-var
-  Toks: TRawTokenArray;
-  I, FirstTok, LastTok, Cur, ParenDepth, BlkDepth, StartTok, EndTok: Integer;
-  L: string;
-begin
-  StartLn := LineNum;
-  EndLn := LineNum;
-  if (FIdx < 0) or (FIdx >= Length(State.Files)) then Exit;
-  Toks := State.Files[FIdx].Tokens;
-  FirstTok := -1;
-  LastTok := -1;
-  for I := 0 to High(Toks) do
-    if Toks[I].Line = LineNum then
-    begin
-      if FirstTok < 0 then FirstTok := I;
-      LastTok := I;
-    end;
-  if FirstTok < 0 then Exit;
 
-  { If the line starts with a block/statement keyword, start after it }
-  L := LowerCase(Toks[FirstTok].Text);
-  if (L = 'begin') or (L = 'then') or (L = 'else') or (L = 'do') or (L = 'of') then
-    Inc(FirstTok);
-  if FirstTok > LastTok then
-  begin
-    StartLn := LineNum;
-    EndLn := LineNum;
-    Exit;
-  end;
-
-  { Walk backward to statement start }
-  ParenDepth := 0;
-  StartTok := FirstTok;
-  Cur := FirstTok;
-  while Cur > 0 do
-  begin
-    Dec(Cur);
-    L := LowerCase(Toks[Cur].Text);
-    if (Toks[Cur].Text = ')') or (Toks[Cur].Text = ']') then Inc(ParenDepth)
-    else if (Toks[Cur].Text = '(') or (Toks[Cur].Text = '[') then
-    begin
-      if ParenDepth = 0 then begin StartTok := Cur + 1; Break; end;
-      Dec(ParenDepth);
-    end;
-    if ParenDepth = 0 then
-    begin
-      if Toks[Cur].Text = ';' then begin StartTok := Cur + 1; Break; end;
-      if (L = 'if') or (L = 'while') or (L = 'for') or (L = 'case') or
-         (L = 'repeat') or (L = 'try') or (L = 'with') then
-      begin
-        StartTok := Cur;
-        Break;
-      end;
-      if (L = 'then') or (L = 'do') or (L = 'else') or (L = 'of') then
-      begin
-        { continue back to the matching if/while/for/case }
-        Continue;
-      end;
-      if L = 'begin' then begin StartTok := Cur + 1; Break; end;
-    end;
-  end;
-  if Cur <= 0 then StartTok := 0;
-
-  { Walk forward to statement end }
-  ParenDepth := 0;
-  BlkDepth := 0;
-  EndTok := LastTok;
-  Cur := LastTok;
-  while Cur < High(Toks) do
-  begin
-    Inc(Cur);
-    L := LowerCase(Toks[Cur].Text);
-    if (Toks[Cur].Text = '(') or (Toks[Cur].Text = '[') then Inc(ParenDepth)
-    else if (Toks[Cur].Text = ')') or (Toks[Cur].Text = ']') then
-    begin
-      if ParenDepth > 0 then Dec(ParenDepth);
-    end
-    else if ParenDepth = 0 then
-    begin
-      if (L = 'begin') or (L = 'case') or (L = 'try') or (L = 'repeat') then Inc(BlkDepth)
-      else if (L = 'end') or (L = 'until') then
-      begin
-        if BlkDepth > 0 then Dec(BlkDepth);
-      end
-      else if (Toks[Cur].Text = ';') and (BlkDepth = 0) then
-      begin
-        EndTok := Cur;
-        Break;
-      end;
-    end;
-  end;
-  if Cur > High(Toks) then EndTok := High(Toks);
-
-  StartLn := Toks[StartTok].Line;
-  EndLn := Toks[EndTok].Line;
-end;
 { Build read-full output: emit source lines for a target, expanding to full
   statement/block boundaries and optionally inlining includes. }
 { Emit a line range from a file, following include directives via TreeEdges.
@@ -7723,7 +8908,7 @@ begin
           HasInclude := True;
           TgtIdx := State.TreeEdges[EdgeIdx].TargetFileIdx;
           EmitGetBlockLinesToSL(TgtIdx, 1, Length(State.Files[TgtIdx].Lines), True, Depth + 1, SL);
-          Break;
+          Continue;
         end;
       end;
     if not HasInclude then
@@ -7878,7 +9063,7 @@ begin
     if (LowLine = '{$h+}') or (LowLine = '{$h-}') then Continue;
     { interface routine headers are redundant in a flat program }
     if InInterface and (not InsideType) and
-       ((Copy(LowLine, 1, 9) = 'procedure') or (Copy(LowLine, 1, 8) = 'function')) then
+       (MatchWordIndex(GetNext(LowLine, ' ('), 'function,procedure') > 0) then
       Continue;
     if LowLine = 'initialization' then
     begin
@@ -7922,7 +9107,7 @@ begin
         if (State.Types[J].FileIdx <> State.Types[I].FileIdx) and
            SameText(State.Types[I].Name, State.Types[J].Name) then
         begin
-          WriteLn(ErrOutput, 'Warning: duplicate type "', State.Types[I].Name,
+          WriteLn(ErrOutput, TAG_WARNING + 'duplicate type "', State.Types[I].Name,
             '" in ', FileDisplay(State.Types[I].FileIdx), ' and ',
             FileDisplay(State.Types[J].FileIdx));
           Break;
@@ -7942,7 +9127,7 @@ begin
             S2 := S2 + LowerCase(State.Routines[J].Params[K].Detail) + ';';
           if S1 = S2 then
           begin
-            WriteLn(ErrOutput, 'Warning: duplicate routine "', State.Routines[I].Name,
+            WriteLn(ErrOutput, TAG_WARNING + 'duplicate routine "', State.Routines[I].Name,
               '" in ', FileDisplay(State.Routines[I].FileIdx), ' and ',
               FileDisplay(State.Routines[J].FileIdx));
             Break;
@@ -8035,44 +9220,40 @@ begin
   Inc(Result, Line);
 end;
 
+
 procedure CollectBranchSpans(const Blk: TLogicBlock; var Spans: TStmtSpanArray);
 var
   Toks: TRawTokenArray;
   SI, EI, I, J, K, Depth, N: Integer;
-  Low: string;
   IsCase: Boolean;
   S: TStmtSpan;
 begin
   IsCase := Pos('case', LowerCase(Blk.LabelText)) > 0;
   Toks := State.Files[Blk.FileIdx].Tokens;
   SI := -1; EI := -1;
-  for I := 0 to High(Toks) do
-  begin
-    if (SI < 0) and (Toks[I].Line >= Blk.StartLine) then SI := I;
-    if (SI >= 0) and (Toks[I].Line > Blk.EndLine) then Break;
-    if (SI >= 0) and (Toks[I].Line <= Blk.EndLine) then EI := I;
-  end;
+  SI := FirstTokenAtOrAfterLine(Toks, Blk.StartLine);
+  EI := FirstTokenAtOrAfterLine(Toks, Blk.EndLine + 1) - 1;
   if (SI < 0) or (EI < SI) then Exit;
   { Single-statement branch bodies: 'if c then S;', 'for .. do S;',
     'while .. do S;', case labels 'N: S;' and 'else S;'. These are real
     statements even without a begin..end wrapper. }
   for I := SI to EI do
   begin
-    Low := LowerCase(Toks[I].Text);
- if not ((Low = 'then') or (Low = 'do') or (Low = 'else') or (IsCase and (Low = ':'))) then Continue;
+
+    if not ((Toks[I].KwID in [KW_THEN, KW_DO, KW_ELSE]) or (IsCase and (Toks[I].Text = ':'))) then Continue;
     J := I + 1;
     if J > EI then Continue;
-    if LowerCase(Toks[J].Text) = 'begin' then Continue;
+    if Toks[J].KwID = KW_BEGIN then Continue;
     Depth := 0;
     K := J;
     while K <= EI do
     begin
-      Low := LowerCase(Toks[K].Text);
+
       if (Toks[K].Text = '(') or (Toks[K].Text = '[') then Inc(Depth)
       else if (Toks[K].Text = ')') or (Toks[K].Text = ']') then
       begin if Depth > 0 then Dec(Depth); end
       else if (Depth = 0) and
-        ((Toks[K].Text = ';') or (Low = 'else') or (Low = 'end')) then Break;
+        ((Toks[K].Text = ';') or (Toks[K].KwID = KW_ELSE) or (Toks[K].KwID = KW_END)) then Break;
       Inc(K);
     end;
     if K < J then Continue;
@@ -8113,10 +9294,12 @@ begin
   begin
     Toks := State.Files[Blk.FileIdx].Tokens;
     OpenIdx := -1;
-    for I := 0 to High(Toks) do
-      if (Toks[I].Line >= Blk.StartLine) and (Toks[I].Line <= Blk.EndLine) and
-         (LowerCase(Toks[I].Text) = 'begin') then
-      begin OpenIdx := I; Break; end;
+    I := FirstTokenAtOrAfterLine(Toks, Blk.StartLine);
+    while (I <= High(Toks)) and (Toks[I].Line <= Blk.EndLine) do
+    begin
+      if Toks[I].KwID = KW_BEGIN then begin OpenIdx := I; Break; end;
+      Inc(I);
+    end;
     if OpenIdx >= 0 then
     begin
       CollectStatementsInRange(Blk.FileIdx, Toks[OpenIdx].Line, Blk.EndLine, Sub);
@@ -8153,7 +9336,54 @@ begin
       begin Result := Toks[I + 1].Text; Exit; end;
 end;
 
+function GSSegmentForBlockUncached(BIdx: Integer; out Skip: Boolean): string; forward;
+function GSSegmentWithOrdinalUncached(BIdx: Integer): string; forward;
+
+{ Cached wrappers: both segment functions are pure in the block index, so
+  each block is analyzed once no matter how many statements walk its chain. }
 function GSSegmentForBlock(BIdx: Integer; out Skip: Boolean): string;
+begin
+  if (BIdx >= 0) and (BIdx < Length(GSBaseSegValid)) and GSBaseSegValid[BIdx] then
+  begin
+    Skip := GSBaseSegSkip[BIdx];
+    Result := GSBaseSegCache[BIdx];
+    Exit;
+  end;
+  Result := GSSegmentForBlockUncached(BIdx, Skip);
+  if (BIdx >= 0) and (BIdx < Length(State.LogicBlocks)) then
+  begin
+    if Length(GSBaseSegValid) < Length(State.LogicBlocks) then
+    begin
+      SetLength(GSBaseSegCache, Length(State.LogicBlocks));
+      SetLength(GSBaseSegSkip, Length(State.LogicBlocks));
+      SetLength(GSBaseSegValid, Length(State.LogicBlocks));
+    end;
+    GSBaseSegValid[BIdx] := True;
+    GSBaseSegSkip[BIdx] := Skip;
+    GSBaseSegCache[BIdx] := Result;
+  end;
+end;
+
+function GSSegmentWithOrdinal(BIdx: Integer): string;
+begin
+  if (BIdx >= 0) and (BIdx < Length(GSOrdSegValid)) and GSOrdSegValid[BIdx] then
+  begin
+    Result := GSOrdSegCache[BIdx];
+    Exit;
+  end;
+  Result := GSSegmentWithOrdinalUncached(BIdx);
+  if (BIdx >= 0) and (BIdx < Length(State.LogicBlocks)) then
+  begin
+    if Length(GSOrdSegValid) < Length(State.LogicBlocks) then
+      SetLength(GSOrdSegValid, Length(State.LogicBlocks));
+    if Length(GSOrdSegCache) < Length(State.LogicBlocks) then
+      SetLength(GSOrdSegCache, Length(State.LogicBlocks));
+    GSOrdSegValid[BIdx] := True;
+    GSOrdSegCache[BIdx] := Result;
+  end;
+end;
+
+function GSSegmentForBlockUncached(BIdx: Integer; out Skip: Boolean): string;
 var L: string; P: Integer;
 begin
   Skip := False;
@@ -8182,7 +9412,7 @@ begin
   if P > 0 then Result := Copy(L, 1, P - 1) else Result := L;
 end;
 
-function GSSegmentWithOrdinal(BIdx: Integer): string;
+function GSSegmentWithOrdinalUncached(BIdx: Integer): string;
 var Base, S2: string; Skip, Skip2: Boolean; P, I, Cnt, Ord: Integer;
 begin
   Result := '';
@@ -8202,7 +9432,15 @@ begin
 end;
 
 function BuildGSSemanticPath(BIdx, StmtIdx: Integer): string;
-var Chain: TStringArray; Cur, I: Integer; Seg: string;
+var Chain: TStringArray; Cur, I, J, K, N: Integer; Seg, B1: string;
+
+  function Base(const S: string): string;
+  var P: Integer;
+  begin
+    P := Pos('[', S);
+    if P > 0 then Result := Copy(S, 1, P - 1) else Result := S;
+  end;
+
 begin
   SetLength(Chain, 0);
   Cur := BIdx;
@@ -8212,8 +9450,49 @@ begin
     if Seg <> '' then begin SetLength(Chain, Length(Chain) + 1); Chain[High(Chain)] := Seg; end;
     Cur := State.LogicBlocks[Cur].ParentIdx;
   end;
+  { Collapse else-if chains into one else[N] segment. FPC models these either
+    as consecutive else blocks or as alternating if/else blocks. A single
+    standalone if.else is left unchanged for compatibility. }
+  I := 0;
+  while I <= High(Chain) do
+  begin
+    B1 := Base(Chain[I]);
+    if B1 = 'else' then
+    begin
+      N := 0;
+      J := I;
+      while J <= High(Chain) do
+      begin
+        if Base(Chain[J]) = 'else' then begin Inc(N); Inc(J); end else Break;
+      end;
+      if N >= 2 then
+      begin
+        Chain[I] := 'else[' + IntToStr(N) + ']';
+        for K := I + 1 to J - 1 do Chain[K] := '';
+        I := J;
+        Continue;
+      end;
+    end
+    else if B1 = 'if' then
+    begin
+      J := I;
+      N := 0;
+      while (J + 1 <= High(Chain)) and (Base(Chain[J]) = 'if') and
+            (Base(Chain[J + 1]) = 'else') do
+      begin Inc(N); Inc(J, 2); end;
+      if N >= 2 then
+      begin
+        Chain[I] := 'else[' + IntToStr(N) + ']';
+        for K := I + 1 to J - 1 do Chain[K] := '';
+        I := J;
+        Continue;
+      end;
+    end;
+    Inc(I);
+  end;
   Result := GSRootName;
-  for I := High(Chain) downto 0 do Result := Result + '.' + Chain[I];
+  for I := High(Chain) downto 0 do
+    if Chain[I] <> '' then Result := Result + '.' + Chain[I];
   Result := Result + '.' + IntToStr(StmtIdx);
 end;
 
@@ -8225,34 +9504,619 @@ begin
     if SameText(GStmts[I].SemanticPath, Trim(S)) then begin Result := I + 1; Exit; end;
 end;
 
+procedure EmitGSPathAdvice(const Query: string);
+var
+  I, Shown: Integer;
+  Q, P: string;
+begin
+  Q := Trim(Query);
+  if Q = '' then Exit;
+  Q := LowerCase(Q);
+  Shown := 0;
+  for I := 0 to High(GStmts) do
+  begin
+    P := LowerCase(GStmts[I].SemanticPath);
+    if Pos(Q, P) > 0 then
+    begin
+      WriteLn(ErrOutput, TAG_ADVICE + 'Candidate: ' + GStmts[I].SemanticPath +
+        ' (GS' + IntToStr(I + 1) + ')');
+      Inc(Shown);
+      if Shown >= 8 then Break;
+    end;
+  end;
+  if Shown = 0 then
+    WriteLn(ErrOutput, TAG_ADVICE + 'No semantic path contains "' + Trim(Query) +
+      '"; run -gsline to list exact paths.')
+  else
+    WriteLn(ErrOutput, TAG_ADVICE + 'Use the exact semantic path shown by -gsline (matching is case-insensitive).');
+end;
+function BatchCopyFile(const Src, Dst: string): Boolean;
+var
+  InFS, OutFS: TFileStream;
+begin
+  Result := False;
+  try
+    InFS := TFileStream.Create(Src, fmOpenRead or fmShareDenyNone);
+    try
+      OutFS := TFileStream.Create(Dst, fmCreate);
+      try
+        OutFS.CopyFrom(InFS, 0);
+      finally
+        OutFS.Free;
+      end;
+    finally
+      InFS.Free;
+    end;
+    Result := True;
+  except
+    Result := False;
+  end;
+end;
+
+procedure RestoreBatchSnapshot(const Snap, TargetFile, OkMsg, FailMsg: string; HaltOnFail: Boolean);
+begin
+  if BatchCopyFile(Snap, TargetFile) then
+  begin
+    DeleteFile(Snap);
+    WriteLn(ErrOutput, OkMsg);
+  end
+  else if HaltOnFail then
+    ErrHalt(FailMsg)
+  else
+    WriteLn(ErrOutput, FailMsg);
+end;
+
+function BatchCommandWithFile(const Base, Tmp: string): string;
+var
+  L, Rest: string;
+begin
+  L := Trim(Base);
+  if (Length(L) >= 14) and SameText(Copy(L, 1, 14), '-insert-after ') then
+  begin
+    Rest := Trim(Copy(L, 15, MaxInt));
+    Result := '-insert-file-after ' + Rest + ' ' + Tmp;
+    Exit;
+  end;
+  if (Length(L) >= 15) and SameText(Copy(L, 1, 15), '-insert-before ') then
+  begin
+    Rest := Trim(Copy(L, 16, MaxInt));
+    Result := '-insert-file-before ' + Rest + ' ' + Tmp;
+    Exit;
+  end;
+  Result := L + ' --file ' + QuotedStr(Tmp);
+end;
+
+procedure BuildGlobalStmtMap; forward;
+function GSPathAtSourceLine(const FileName: string; LineNo: Integer; Col: Integer = 0): string;
+var
+  I: Integer;
+  ShortName: string;
+begin
+  Result := '';
+  ShortName := ExtractFileName(FileName);
+  if Length(GStmts) = 0 then BuildGlobalStmtMap;
+  { Column-aware: prefer statement containing (LineNo,Col) on same physical line. }
+  if Col > 0 then
+    for I := 0 to High(GStmts) do
+      if (GStmts[I].FileIdx >= 0) and (GStmts[I].FileIdx < Length(State.Files)) then
+        if (SameText(State.Files[GStmts[I].FileIdx].DisplayName, FileName) or SameText(ExtractFileName(State.Files[GStmts[I].FileIdx].DisplayName), ShortName)) and
+           (LineNo >= GStmts[I].StartLine) and (LineNo <= GStmts[I].EndLine) then
+        begin
+          if (GStmts[I].StartLine = LineNo) and (GStmts[I].EndLine = LineNo) then
+          begin
+            if (Col >= GStmts[I].StartCol) and (Col <= GStmts[I].EndCol) then
+            begin Result := GStmts[I].SemanticPath; Exit; end;
+          end
+          else if ((GStmts[I].StartLine < LineNo) or (Col >= GStmts[I].StartCol)) and
+                  ((GStmts[I].EndLine > LineNo) or (Col <= GStmts[I].EndCol)) then
+          begin Result := GStmts[I].SemanticPath; Exit; end;
+        end;
+  for I := 0 to High(GStmts) do
+    if (GStmts[I].FileIdx >= 0) and (GStmts[I].FileIdx < Length(State.Files)) then
+      if (SameText(State.Files[GStmts[I].FileIdx].DisplayName, FileName) or SameText(ExtractFileName(State.Files[GStmts[I].FileIdx].DisplayName), ShortName)) and
+         (LineNo >= GStmts[I].StartLine) and (LineNo <= GStmts[I].EndLine) then
+      begin
+        Result := GStmts[I].SemanticPath;
+        Exit;
+      end;
+end;
+
+
+function RunCapturedProcess(const Cmd: string; out OutText: string): Integer;
+var
+  Tmp: string;
+  SL: TStringList;
+  I: Integer;
+begin
+  { Redirect via cmd.exe instead of pipes: draining a pipe after poWaitOnExit
+    can deadlock when the child fills the pipe buffer. }
+  Tmp := GetTempDir + 'fpctools_capture_' + IntToStr(GetTickCount64) + '.txt';
+  Result := ExecuteProcess('cmd.exe', '/c "' + Cmd + ' > "' + Tmp + '" 2>&1"');
+  OutText := '';
+  if FileExists(Tmp) then
+  begin
+    SL := TStringList.Create;
+    try
+      SL.LoadFromFile(Tmp);
+      for I := 0 to SL.Count - 1 do
+        OutText := OutText + SL[I] + #10;
+    finally
+      SL.Free;
+    end;
+    DeleteFile(Tmp);
+  end;
+end;
+function FindDiagParen(const S: string): Integer;
+var
+  J, K: Integer;
+begin
+  Result := 0;
+  for J := 1 to Length(S) do
+    if S[J] = '(' then
+    begin
+      K := J + 1;
+      while (K <= Length(S)) and (S[K] >= '0') and (S[K] <= '9') do Inc(K);
+      if (K > J + 1) and (K <= Length(S)) and (S[K] = ',') then
+      begin
+        Inc(K);
+        while (K <= Length(S)) and (S[K] >= '0') and (S[K] <= '9') do Inc(K);
+        if (K <= Length(S)) and (S[K] = ')') then
+        begin
+          Result := J;
+          Exit;
+        end;
+      end;
+    end;
+end;
+procedure RunCompileAndMap(const SourcePath: string);
+var
+  OutText, S, Cmd, FilePart, Level, GSPath, Tag: string;
+  Lines: TStringList;
+  I, P1, P2, P3, ErrCnt, WarnCnt, ExitStatus, LineNo, ColNo: Integer;
+begin
+  if SameText(ExtractFileExt(SourcePath), '.lpi') then
+    Cmd := 'lazbuild "' + SourcePath + '"'
+  else
+    Cmd := 'fpc -Mobjfpc -Sh "' + SourcePath + '"';
+  if CompilerOverride <> '' then
+  begin
+    if (Pos('%s', CompilerOverride) > 0) or (Pos('%f', CompilerOverride) > 0) then
+    begin
+      Cmd := StringReplace(CompilerOverride, '%s', '"' + SourcePath + '"', [rfIgnoreCase, rfReplaceAll]);
+      Cmd := StringReplace(Cmd, '%f', '"' + SourcePath + '"', [rfIgnoreCase, rfReplaceAll]);
+    end
+    else
+      Cmd := CompilerOverride + ' "' + SourcePath + '"';
+  end;
+
+  WriteLn(Output, '=== COMPILE: ', Cmd, ' ===');
+  ExitStatus := RunCapturedProcess(Cmd, OutText);
+
+  Lines := TStringList.Create;
+  try
+    Lines.Text := OutText;
+    ErrCnt := 0;
+    WarnCnt := 0;
+    for I := 0 to Lines.Count - 1 do
+    begin
+      S := Trim(Lines[I]);
+      P1 := FindDiagParen(S);
+      if P1 = 0 then Continue;
+      P2 := PosEx(',', S, P1);
+      P3 := PosEx(')', S, P2);
+      if (P2 = 0) or (P3 = 0) then Continue;
+      FilePart := Trim(Copy(S, 1, P1 - 1));
+      LineNo := StrToIntDef(Trim(Copy(S, P1 + 1, P2 - P1 - 1)), 0);
+      ColNo := StrToIntDef(Trim(Copy(S, P2 + 1, P3 - P2 - 1)), 0);
+      if LineNo < 1 then Continue;
+      Level := Trim(Copy(S, P3 + 1, MaxInt));
+      if Pos(':', Level) > 0 then
+        Level := Trim(Copy(Level, 1, Pos(':', Level) - 1));
+      if (Pos('Error', Level) > 0) or (Pos('Fatal', Level) > 0) then
+      begin
+        Tag := TAG_ERROR;
+        Inc(ErrCnt);
+      end
+      else if Pos('Warning', Level) > 0 then
+      begin
+        Tag := TAG_WARNING;
+        Inc(WarnCnt);
+      end
+      else
+        Tag := '[INFO] ';
+      GSPath := GSPathAtSourceLine(FilePart, LineNo, ColNo);
+      if GSPath <> '' then
+        WriteLn(Output, Tag + S + '  => GS ' + GSPath)
+      else
+        WriteLn(Output, Tag + S);
+    end;
+    WriteLn(Output, '=== Compile result: ', ErrCnt, ' error(s), ', WarnCnt,
+      ' warning(s), exit ', ExitStatus, ' ===');
+  finally
+    Lines.Free;
+  end;
+  if ExitStatus <> 0 then Halt(1) else Halt(0);
+end;
+
+
+procedure RunBatch(const PlanPath, TargetFile: string);
+var
+  PlanLines: TStringList;
+  Edits, Texts: TStringArray;
+  I, Total, Status, Baseline, After: Integer;
+  S, ExePath, Snap, Cmd, Tmp, Continuation: string;
+  Failed: Boolean;
+  TF: TextFile;
+begin
+  PlanLines := TStringList.Create;
+  try
+    if not FileExists(PlanPath) then
+    begin
+      ErrHalt(TAG_ERROR + 'Batch plan not found: ' + PlanPath);
+    end;
+    PlanLines.LoadFromFile(PlanPath);
+    SetLength(Edits, 0);
+    SetLength(Texts, 0);
+    for I := 0 to PlanLines.Count - 1 do
+    begin
+      S := Trim(PlanLines[I]);
+      if S = '' then Continue;
+      if (Length(S) > 0) and (S[1] = '#') then Continue;
+      Continuation := '';
+      if S[1] = '+' then
+      begin
+        Continuation := Trim(Copy(S, 2, MaxInt));
+        if (Length(Continuation) > 0) and (Continuation[1] = ':') then
+          Continuation := Trim(Copy(Continuation, 2, MaxInt));
+        if (Length(Continuation) > 0) and SameText(Continuation, 'continue:') then
+          Continuation := '';
+        if Length(Edits) = 0 then
+        begin
+          ErrHalt(TAG_ERROR + 'Continuation before edit: ' + S);
+        end;
+        if Texts[High(Texts)] = '' then Texts[High(Texts)] := Continuation
+        else Texts[High(Texts)] := Texts[High(Texts)] + #13#10 + Continuation;
+      end
+      else
+      begin
+        SetLength(Edits, Length(Edits) + 1);
+        Edits[High(Edits)] := S;
+        SetLength(Texts, Length(Texts) + 1);
+        Texts[High(Texts)] := '';
+      end;
+    end;
+  finally
+    PlanLines.Free;
+  end;
+
+  if Length(Edits) = 0 then
+  begin
+    ErrHalt(TAG_ERROR + 'No edits in batch plan: ' + PlanPath);
+  end;
+  if not FileExists(TargetFile) then
+  begin
+    ErrHalt(TAG_ERROR + 'Target file not found: ' + TargetFile);
+  end;
+
+  ExePath := ParamStr(0);
+  Snap := TargetFile + '.fpctools.batch.bak';
+  if not BatchCopyFile(TargetFile, Snap) then
+  begin
+    ErrHalt(TAG_ERROR + 'Batch cannot snapshot target file: ' + TargetFile);
+  end;
+  Total := Length(Edits);
+  WriteLn(Output, '=== BATCH: ', PlanPath, ' (', Total, ' edit(s)) on ', ExtractFileName(TargetFile), ' ===');
+
+  WriteLn(Output, '--- Pre-flight (dry run) ---');
+  for I := 0 to Total - 1 do
+  begin
+    Cmd := Edits[I];
+    Tmp := TargetFile + '.fpctools.batch.txt' + IntToStr(I);
+    if Texts[I] <> '' then
+    begin
+      AssignFile(TF, Tmp);
+      Rewrite(TF);
+      Write(TF, Texts[I]);
+      CloseFile(TF);
+      Cmd := BatchCommandWithFile(Cmd, Tmp);
+    end;
+    Status := ExecuteProcess(ExePath, Cmd + ' --diff --verify --no-cache "' + TargetFile + '"');
+    if Status <> 0 then
+    begin
+      WriteLn(ErrOutput, TAG_ERROR + 'Pre-flight failed on edit ', I + 1, ': ', Edits[I]);
+      if FileExists(Tmp) then DeleteFile(Tmp);
+      DeleteFile(Snap);
+      Halt(Status);
+    end
+    else
+      WriteLn(Output, '  [OK] ', Edits[I]);
+  end;
+
+  Status := ExecuteProcess(ExePath, '-check --no-cache "' + TargetFile + '"');
+  Baseline := Status;
+
+  WriteLn(Output, '--- Applying ---');
+  Failed := False;
+  for I := 0 to Total - 1 do
+  begin
+    Cmd := Edits[I];
+    Tmp := TargetFile + '.fpctools.batch.txt' + IntToStr(I);
+    if Texts[I] <> '' then
+      Cmd := BatchCommandWithFile(Cmd, Tmp);
+    Status := ExecuteProcess(ExePath, Cmd + ' --verify --no-cache "' + TargetFile + '"');
+    if Status <> 0 then
+    begin
+      WriteLn(ErrOutput, TAG_ERROR + 'Edit ', I + 1, ' failed: ', Edits[I]);
+      Failed := True;
+    end
+    else
+      WriteLn(Output, '  [OK] ', Edits[I]);
+    if Failed then Break;
+  end;
+
+  for I := 0 to Total - 1 do
+  begin
+    Tmp := TargetFile + '.fpctools.batch.txt' + IntToStr(I);
+    if FileExists(Tmp) then DeleteFile(Tmp);
+  end;
+
+  if Failed then
+  begin
+    RestoreBatchSnapshot(Snap, TargetFile,
+      TAG_ADVICE + 'Batch aborted; file restored from snapshot.',
+      TAG_ERROR + 'Batch aborted; RESTORE FAILED - file may be modified: ' + TargetFile, True);
+  end;
+
+  Status := ExecuteProcess(ExePath, '-check --no-cache "' + TargetFile + '"');
+  After := Status;
+  WriteLn(Output, '--- Result ---');
+  WriteLn(Output, 'Baseline ExitMask: ', Baseline, '  After: ', After);
+  if ((After or Baseline) <> Baseline) then
+  begin
+    RestoreBatchSnapshot(Snap, TargetFile,
+      TAG_ERROR + 'Post-check worse than baseline; file restored.',
+      TAG_ERROR + 'Post-check worse than baseline; RESTORE FAILED: ' + TargetFile, False);
+  end
+  else
+    DeleteFile(Snap);
+  WriteLn(Output, 'Batch complete: ', Total, ' edit(s) applied.');
+  if After <> 0 then Halt(After) else Halt(0);
+end;
+
+procedure RunCheckProject(const ProjPath: string);
+var
+  Lines: TStringList;
+  Units: TStringArray;
+  I, J, Total, Aggregate, Status, P: Integer;
+  ProjDir, UnitPath, ExePath: string;
+  S, OutText, MaskStr, Cmd: string;
+  InUnit: Boolean;
+  IsLpi: Boolean;
+begin
+  Lines := TStringList.Create;
+  try
+    if not FileExists(ProjPath) then
+    begin
+      ErrHalt(TAG_ERROR + 'Project file not found: ' + ProjPath);
+    end;
+    Lines.LoadFromFile(ProjPath);
+    ProjDir := ExtractFilePath(ExpandFileName(ProjPath));
+    SetLength(Units, 0);
+    InUnit := False;
+    IsLpi := SameText(ExtractFileExt(ProjPath), '.lpi');
+    for I := 0 to Lines.Count - 1 do
+    begin
+      S := Trim(Lines[I]);
+      if S = '' then Continue;
+      if (Length(S) > 0) and (S[1] = '#') then Continue;
+      if IsLpi then
+      begin
+        if Pos('<Unit>', S) > 0 then InUnit := True;
+        if Pos('</Unit>', S) > 0 then
+        begin
+          InUnit := False;
+          Continue;
+        end;
+        if not InUnit then Continue;
+        if Pos('Filename Value="', S) > 0 then
+        begin
+          J := Pos('Filename Value="', S) + Length('Filename Value="');
+          UnitPath := Copy(S, J, MaxInt);
+          P := Pos('"', UnitPath);
+          if P > 0 then UnitPath := Copy(UnitPath, 1, P - 1);
+          if UnitPath <> '' then
+          begin
+            SetLength(Units, Length(Units) + 1);
+            Units[High(Units)] := UnitPath;
+          end;
+        end;
+      end
+      else
+      begin
+        SetLength(Units, Length(Units) + 1);
+        Units[High(Units)] := S;
+      end;
+    end;
+  finally
+    Lines.Free;
+  end;
+
+  if Length(Units) = 0 then
+  begin
+    ErrHalt(TAG_ERROR + 'No units found in project file: ' + ProjPath);
+  end;
+
+  ExePath := ParamStr(0);
+  Aggregate := 0;
+  Total := Length(Units);
+  WriteLn(Output, '=== PROJECT CHECK: ', ProjPath, ' (', Total, ' unit(s)) ===');
+  for I := 0 to Total - 1 do
+  begin
+    UnitPath := Units[I];
+    if not ( (Length(UnitPath) > 1) and ((UnitPath[2] = ':') or (UnitPath[1] = '\') or (UnitPath[1] = '/')) ) then
+    begin
+      if FileExists(ProjDir + UnitPath) then
+        UnitPath := ProjDir + UnitPath
+      else if FileExists(GetCurrentDir + '\' + UnitPath) then
+        UnitPath := GetCurrentDir + '\' + UnitPath
+      else
+        UnitPath := ProjDir + UnitPath;
+    end;
+    UnitPath := ExpandFileName(UnitPath);
+    if not FileExists(UnitPath) then
+    begin
+      WriteLn(Output, Format('  [MISSING] %-40s', [Units[I]]));
+      Aggregate := Aggregate or EXIT_BIT_INCLUDE;
+      Continue;
+    end;
+    Cmd := '"' + ExePath + '" -check --no-cache';
+    if StrictMode then Cmd := Cmd + ' --strict';
+    Cmd := Cmd + ' "' + UnitPath + '"';
+    Status := RunCapturedProcess(Cmd, OutText);
+    Aggregate := Aggregate or Status;
+    MaskStr := '';
+    P := Pos('ExitMask:', OutText);
+    if P > 0 then
+    begin
+      MaskStr := Trim(Copy(OutText, P + Length('ExitMask:'), MaxInt));
+      P := Pos(#10, MaskStr);
+      if P > 0 then MaskStr := Trim(Copy(MaskStr, 1, P - 1));
+      P := Pos(#13, MaskStr);
+      if P > 0 then MaskStr := Trim(Copy(MaskStr, 1, P - 1));
+    end;
+    if MaskStr = '' then MaskStr := IntToStr(Status);
+    if Status = 0 then
+      WriteLn(Output, Format('  [OK     ] %-40s ExitMask %s', [ExtractFileName(UnitPath), MaskStr]))
+    else
+      WriteLn(Output, Format('  [FAIL   ] %-40s ExitMask %s', [ExtractFileName(UnitPath), MaskStr]));
+  end;
+  WriteLn(Output, '=== Project ExitMask: ', Aggregate, ' (', Total, ' unit(s)) ===');
+  ProjectExitCode := Aggregate;
+end;
+
+function ExactStatementText(FIdx, StartLn, StartCol, EndLn, EndCol: Integer): string;
+var
+  K, C1, C2: Integer;
+  L: string;
+begin
+  Result := '';
+  if (FIdx < 0) or (FIdx >= Length(State.Files)) then Exit;
+  if (StartLn < 1) or (EndLn < StartLn) or
+     (EndLn > Length(State.Files[FIdx].Lines)) then Exit;
+  if StartLn = EndLn then
+  begin
+    L := State.Files[FIdx].Lines[StartLn - 1];
+    C1 := StartCol; if C1 < 1 then C1 := 1;
+    C2 := EndCol - 1; if C2 > Length(L) then C2 := Length(L);
+    if C1 <= C2 then Result := Copy(L, C1, C2 - C1 + 1);
+  end
+  else
+  begin
+    Result := '';
+    for K := StartLn to EndLn do
+    begin
+      if (K < 1) or (K > Length(State.Files[FIdx].Lines)) then Continue;
+      L := State.Files[FIdx].Lines[K - 1];
+      if K = StartLn then
+      begin
+        C1 := StartCol; if C1 < 1 then C1 := 1;
+        if C1 <= Length(L) then L := Copy(L, C1, MaxInt) else L := '';
+      end;
+      if K = EndLn then
+      begin
+        C2 := EndCol - 1; if C2 > Length(L) then C2 := Length(L);
+        if C2 >= 1 then L := Copy(L, 1, C2) else L := '';
+      end;
+      if Result <> '' then Result := Result + LineEnding;
+      Result := Result + L;
+    end;
+  end;
+  Result := Trim(Result);
+end;
+
 procedure BuildGlobalStmtMap;
 var
-  B, S, I, J, K, N, Best, BestDepth, SubIdx, CurBest: Integer;
-  SortedSpan: TStmtSpan;
+  B, S, I, J, N, Best, BestDepth, SubIdx, CurBest: Integer;
+  GF, GSLine, GSCol, GELine, GECol, Lo, Hi, Mid: Integer;
+  A, B1, P, Width, MidR: Integer;
+  Idx, TmpIdx: TIntArray;
+  SortedG: TGlobalStmtInfoArray;
   Spans, SubSpans: TStmtSpanArray;
-  Info, Tmp: TGlobalStmtInfo;
+  Info: TGlobalStmtInfo;
   Duplicate: Boolean;
   Blk: TLogicBlock;
+  Seen: TStringList;
+  FileBlocks: TIntArrayList;
+  Key: string;
+  Bi, F: Integer;
+  SpanCache: TBlockSpanCache;
+
+  procedure EnsureBlockSpans(BIdx: Integer; var OutSpans: TStmtSpanArray);
+  var JJ, KK: Integer; SS: TStmtSpan;
+  begin
+    if (BIdx < 0) or (BIdx >= Length(SpanCache)) then begin SetLength(OutSpans, 0); Exit; end;
+    if not SpanCache[BIdx].Ready then
+    begin
+      CollectGlobalBlockSpans(State.LogicBlocks[BIdx], SpanCache[BIdx].Spans);
+      for JJ := 1 to High(SpanCache[BIdx].Spans) do
+      begin
+        SS := SpanCache[BIdx].Spans[JJ];
+        KK := JJ - 1;
+        while (KK >= 0) and
+          ((SpanCache[BIdx].Spans[KK].StartLine > SS.StartLine) or
+           ((SpanCache[BIdx].Spans[KK].StartLine = SS.StartLine) and
+            (SpanCache[BIdx].Spans[KK].StartCol > SS.StartCol))) do
+        begin
+          SpanCache[BIdx].Spans[KK + 1] := SpanCache[BIdx].Spans[KK];
+          Dec(KK);
+        end;
+        SpanCache[BIdx].Spans[KK + 1] := SS;
+      end;
+      SpanCache[BIdx].Ready := True;
+    end;
+    OutSpans := SpanCache[BIdx].Spans;
+  end;
 begin
   SetLength(GStmts, 0);
+  Seen := TStringList.Create;
+  Seen.Sorted := True;
+  SetLength(FileBlocks, Length(State.Files));
+  SetLength(SpanCache, Length(State.LogicBlocks));
+  for B := 0 to High(State.LogicBlocks) do
+  begin
+    F := State.LogicBlocks[B].FileIdx;
+    if (F < 0) or (F >= Length(FileBlocks)) then Continue;
+    J := Length(FileBlocks[F]);
+    SetLength(FileBlocks[F], J + 1);
+    FileBlocks[F][J] := B;
+  end;
+  for F := 0 to High(FileBlocks) do
+    for Bi := 1 to High(FileBlocks[F]) do
+    begin
+      N := FileBlocks[F][Bi];
+      J := Bi - 1;
+      while (J >= 0) and (State.LogicBlocks[FileBlocks[F][J]].StartLine > State.LogicBlocks[N].StartLine) do
+      begin
+        FileBlocks[F][J + 1] := FileBlocks[F][J];
+        Dec(J);
+      end;
+      FileBlocks[F][J + 1] := N;
+    end;
   GSRootName := GetGSRootName(0);
-  { Phase 1: collect unique statement spans. }
+  { Phase 1: collect unique statement spans; O(1) dedup via sorted key set. }
   for B := 0 to High(State.LogicBlocks) do
   begin
     Blk := State.LogicBlocks[B];
     if (Blk.FileIdx < 0) or (Blk.FileIdx >= Length(State.Files)) then Continue;
-    CollectGlobalBlockSpans(Blk, Spans);
+    EnsureBlockSpans(B, Spans);
     for S := 0 to High(Spans) do
     begin
-      Duplicate := False;
-      for I := 0 to High(GStmts) do
-        if (GStmts[I].FileIdx = Spans[S].FileIdx) and
-           (GStmts[I].StartLine = Spans[S].StartLine) and
-           (GStmts[I].StartCol = Spans[S].StartCol) and
-           (GStmts[I].EndLine = Spans[S].EndLine) and
-           (GStmts[I].EndCol = Spans[S].EndCol) then
-        begin Duplicate := True; Break; end;
+      Key := IntToStr(Spans[S].FileIdx) + ':' + IntToStr(Spans[S].StartLine) +
+        ':' + IntToStr(Spans[S].StartCol) + ':' + IntToStr(Spans[S].EndLine) +
+        ':' + IntToStr(Spans[S].EndCol);
+      Duplicate := Seen.Find(Key, I);
       if Duplicate then Continue;
+      Seen.Add(Key);
       Info.FileIdx := Spans[S].FileIdx;
       Info.StartLine := Spans[S].StartLine;
       Info.StartCol := Spans[S].StartCol;
@@ -8266,56 +10130,62 @@ begin
       Info.Path := '';
       Info.SemanticPath := '';
       Info.Context := '';
-      Info.Text := Trim(GetLineRaw(Info.FileIdx, Info.StartLine));
+      Info.Text := ExactStatementText(Info.FileIdx, Info.StartLine, Info.StartCol,
+        Info.EndLine, Info.EndCol);
       if Length(Info.Text) > 120 then Info.Text := Copy(Info.Text, 1, 117) + '...';
       N := Length(GStmts);
       SetLength(GStmts, N + 1);
       GStmts[N] := Info;
     end;
   end;
-  { Phase 2: innermost owning block and its statement index. This makes paths
-    mirror nesting and keeps indices in source order within each block. }
+  { Phase 2: innermost owning block and its statement index. Only blocks in the
+    statement's file are examined (pre-indexed above). }
   for I := 0 to High(GStmts) do
   begin
     Best := -1;
     BestDepth := -1;
-    for B := 0 to High(State.LogicBlocks) do
-    begin
-      Blk := State.LogicBlocks[B];
-      if Blk.FileIdx <> GStmts[I].FileIdx then Continue;
-      if (Blk.StartLine > GStmts[I].StartLine) or
-         (Blk.EndLine < GStmts[I].EndLine) then Continue;
-      if (Blk.Depth > BestDepth) or
-         ((Blk.Depth = BestDepth) and (B > Best)) then
-      begin Best := B; BestDepth := Blk.Depth; end;
-    end;
+    GF := GStmts[I].FileIdx;
+    GSLine := GStmts[I].StartLine;
+    GSCol := GStmts[I].StartCol;
+    GELine := GStmts[I].EndLine;
+    GECol := GStmts[I].EndCol;
+    if (GF >= 0) and (GF < Length(FileBlocks)) then
+      for Bi := 0 to High(FileBlocks[GF]) do
+      begin
+        B := FileBlocks[GF][Bi];
+        if State.LogicBlocks[B].StartLine > GSLine then Break;
+        if State.LogicBlocks[B].EndLine < GELine then Continue;
+        if (State.LogicBlocks[B].Depth > BestDepth) or
+           ((State.LogicBlocks[B].Depth = BestDepth) and (B > Best)) then
+        begin Best := B; BestDepth := State.LogicBlocks[B].Depth; end;
+      end;
     if Best < 0 then Continue;
     SubIdx := 0;
     CurBest := Best;
     while (CurBest >= 0) and (SubIdx = 0) do
     begin
-      CollectGlobalBlockSpans(State.LogicBlocks[CurBest], SubSpans);
-      { Index statements in source order within the owning block. }
-      for J := 1 to High(SubSpans) do
+      EnsureBlockSpans(CurBest, SubSpans);
+      { SubSpans are sorted by (StartLine, StartCol): binary-search to the
+        matching run, then compare the exact span. }
+      Lo := 0;
+      Hi := Length(SubSpans);
+      while Lo < Hi do
       begin
-        SortedSpan := SubSpans[J];
-        K := J - 1;
-        while (K >= 0) and
-          ((SubSpans[K].StartLine > SortedSpan.StartLine) or
-           ((SubSpans[K].StartLine = SortedSpan.StartLine) and
-            (SubSpans[K].StartCol > SortedSpan.StartCol))) do
-        begin
-          SubSpans[K + 1] := SubSpans[K];
-          Dec(K);
-        end;
-        SubSpans[K + 1] := SortedSpan;
+        Mid := (Lo + Hi) div 2;
+        if (SubSpans[Mid].StartLine < GSLine) or
+           ((SubSpans[Mid].StartLine = GSLine) and (SubSpans[Mid].StartCol < GSCol)) then
+          Lo := Mid + 1
+        else
+          Hi := Mid;
       end;
-      for J := 0 to High(SubSpans) do
-        if (SubSpans[J].StartLine = GStmts[I].StartLine) and
-           (SubSpans[J].StartCol = GStmts[I].StartCol) and
-           (SubSpans[J].EndLine = GStmts[I].EndLine) and
-           (SubSpans[J].EndCol = GStmts[I].EndCol) then
+      for J := Lo to High(SubSpans) do
+      begin
+        if (SubSpans[J].StartLine > GSLine) or
+           ((SubSpans[J].StartLine = GSLine) and (SubSpans[J].StartCol > GSCol)) then
+          Break;
+        if (SubSpans[J].EndLine = GELine) and (SubSpans[J].EndCol = GECol) then
         begin SubIdx := J + 1; Break; end;
+      end;
       if SubIdx > 0 then
         Best := CurBest
       else
@@ -8332,23 +10202,53 @@ begin
       GStmts[I].Context := State.Routines[State.LogicBlocks[Best].OwnerRoutineIdx].Name +
         ' -> ' + GStmts[I].Context;
   end;
-  { Phase 3: sort by file load order, then source position, then ordinals. }
-  for I := 1 to High(GStmts) do
+  { Phase 3: sort by file load order, then source position. Stable bottom-up
+    merge sort over an index permutation: equal keys keep collection order,
+    exactly like the previous insertion sort, but O(n log n) record moves. }
+  SetLength(Idx, Length(GStmts));
+  for I := 0 to High(Idx) do Idx[I] := I;
+  SetLength(TmpIdx, Length(GStmts));
+  Width := 1;
+  while Width < Length(GStmts) do
   begin
-    Tmp := GStmts[I];
-    J := I - 1;
-    while (J >= 0) and
-      ((GStmts[J].FileIdx > Tmp.FileIdx) or
-       ((GStmts[J].FileIdx = Tmp.FileIdx) and
-        ((GStmts[J].StartLine > Tmp.StartLine) or
-         ((GStmts[J].StartLine = Tmp.StartLine) and
-          (GStmts[J].StartCol > Tmp.StartCol))))) do
+    P := 0;
+    while P < Length(GStmts) do
     begin
-      GStmts[J + 1] := GStmts[J];
-      Dec(J);
+      A := P;
+      MidR := P + Width;
+      if MidR > Length(GStmts) then MidR := Length(GStmts);
+      B1 := MidR;
+      Hi := P + 2 * Width;
+      if Hi > Length(GStmts) then Hi := Length(GStmts);
+      J := P;
+      while (A < MidR) and (B1 < Hi) do
+      begin
+        if (GStmts[Idx[B1]].FileIdx < GStmts[Idx[A]].FileIdx) or
+           ((GStmts[Idx[B1]].FileIdx = GStmts[Idx[A]].FileIdx) and
+            ((GStmts[Idx[B1]].StartLine < GStmts[Idx[A]].StartLine) or
+             ((GStmts[Idx[B1]].StartLine = GStmts[Idx[A]].StartLine) and
+              (GStmts[Idx[B1]].StartCol < GStmts[Idx[A]].StartCol)))) then
+        begin
+          TmpIdx[J] := Idx[B1];
+          Inc(B1);
+        end
+        else
+        begin
+          TmpIdx[J] := Idx[A];
+          Inc(A);
+        end;
+        Inc(J);
+      end;
+      while A < MidR do begin TmpIdx[J] := Idx[A]; Inc(A); Inc(J); end;
+      while B1 < Hi do begin TmpIdx[J] := Idx[B1]; Inc(B1); Inc(J); end;
+      Inc(P, 2 * Width);
     end;
-    GStmts[J + 1] := Tmp;
+    for J := 0 to High(Idx) do Idx[J] := TmpIdx[J];
+    Width := Width * 2;
   end;
+  SetLength(SortedG, Length(GStmts));
+  for I := 0 to High(GStmts) do SortedG[I] := GStmts[Idx[I]];
+  GStmts := SortedG;
   for I := 0 to High(GStmts) do
   begin
     if (I > 0) and (GStmts[I - 1].GlobalLine = GStmts[I].GlobalLine) then
@@ -8356,13 +10256,41 @@ begin
     else
       GStmts[I].LineOrdinal := 1;
   end;
+  { Deduplicate colliding semantic paths by appending source line/col. }
+  for I := 0 to High(GStmts) do
+    if GStmts[I].SemanticPath <> '' then
+      for J := 0 to I - 1 do
+        if SameText(GStmts[J].SemanticPath, GStmts[I].SemanticPath) then
+        begin
+          GStmts[I].SemanticPath := GStmts[I].SemanticPath + ':L' + IntToStr(GStmts[I].StartLine);
+          if GStmts[I].StartCol > 0 then
+            GStmts[I].SemanticPath := GStmts[I].SemanticPath + 'C' + IntToStr(GStmts[I].StartCol);
+          Break;
+        end;
+  Seen.Free;
 end;
-function GSPathAtLine(FileIdx, Line: Integer): string;
+function GSPathAtLine(FileIdx, Line: Integer; Col: Integer = 0): string;
 var I, GL, GE: Integer;
 begin
   Result := '';
   if Length(GStmts) = 0 then BuildGlobalStmtMap;
   GL := GlobalLineOf(FileIdx, Line);
+  { Column-aware: when Col>0 prefer the statement whose span contains (Line,Col)
+    on this line, disambiguating multiple statements on one physical line. }
+  if Col > 0 then
+    for I := 0 to High(GStmts) do
+      if (GStmts[I].FileIdx = FileIdx) and (GStmts[I].StartLine <= Line) and
+         (GStmts[I].EndLine >= Line) then
+      begin
+        if (GStmts[I].StartLine = Line) and (GStmts[I].EndLine = Line) then
+        begin
+          if (Col >= GStmts[I].StartCol) and (Col <= GStmts[I].EndCol) then
+          begin Result := GStmts[I].SemanticPath; Exit; end;
+        end
+        else if ((GStmts[I].StartLine < Line) or (Col >= GStmts[I].StartCol)) and
+                ((GStmts[I].EndLine > Line) or (Col <= GStmts[I].EndCol)) then
+        begin Result := GStmts[I].SemanticPath; Exit; end;
+      end;
   { Prefer a statement starting on this line. }
   for I := 0 to High(GStmts) do
     if GStmts[I].GlobalLine = GL then begin Result := GStmts[I].SemanticPath; Exit; end;
@@ -8406,38 +10334,101 @@ begin
   if not Found then
     WriteLn(ErrOutput, 'No GSLine statement covers global line ', N);
 end;
+function IsGSPrefix(const S: string): Boolean; forward;
+function BuildGSSelection(const Spec: string; out Indices: TIntArray): Integer;
+var
+  I, N, A, B, DashPos: Integer;
+  S, T: string;
+begin
+  SetLength(Indices, 0);
+  S := Strip(Spec, ' ' + #9);
+  if S = '' then Exit(0);
+  while S <> '' do
+  begin
+    N := NextSepPos(S, ',', 1);
+    if N > 0 then
+    begin
+      T := Strip(Copy(S, 1, N - 1), ' ' + #9);
+      S := Strip(Copy(S, N + 1, MaxInt), ' ' + #9);
+    end
+    else
+    begin
+      T := S;
+      S := '';
+    end;
+    if IsGSPrefix(T) then T := Strip(Copy(T, 3, MaxInt), ' ' + #9);
+    DashPos := Pos('-', T);
+    if DashPos > 0 then
+    begin
+      A := StrToIntDef(Strip(Copy(T, 1, DashPos - 1), ' ' + #9), 0);
+      B := StrToIntDef(Strip(Copy(T, DashPos + 1, MaxInt), ' ' + #9), A);
+      if (A < 1) or (B < 1) then Continue;
+      if B < A then
+      begin
+        I := A; A := B; B := I;
+      end;
+      if A > Length(GStmts) then A := Length(GStmts);
+      if B > Length(GStmts) then B := Length(GStmts);
+      for I := A to B do
+      begin
+        N := Length(Indices);
+        SetLength(Indices, N + 1);
+        Indices[N] := I;
+      end;
+    end
+    else
+    begin
+      A := StrToIntDef(T, 0);
+      if (A >= 1) and (A <= Length(GStmts)) then
+      begin
+        N := Length(Indices);
+        SetLength(Indices, N + 1);
+        Indices[N] := A;
+      end;
+    end;
+  end;
+  Result := Length(Indices);
+end;
 
 
 procedure EmitGlobalStmts;
 var
-  A, BEnd, I, DashPos, BIdx: Integer;
-  S, Loc, Sel: string;
+  I, J, BIdx, Count: Integer;
+  Indices: TIntArray;
+  Loc, Sel: string;
 begin
+  Sel := Trim(Options.GlobalLinesSpec);
   if Options.GlobalLineMode or Options.DecodeGSLineMode then
   begin
-    A := Options.GlobalLineNum;
-    BEnd := A;
-    Sel := IntToStr(A);
+    SetLength(Indices, 1);
+    Indices[0] := Options.GlobalLineNum;
+    Sel := IntToStr(Options.GlobalLineNum);
   end
   else
+    Count := BuildGSSelection(Sel, Indices);
+  if Length(Indices) = 0 then
   begin
-    S := Trim(Options.GlobalLinesSpec);
-    Sel := S;
-    DashPos := Pos('-', S);
-    if DashPos > 0 then
-    begin
-      A := StrToIntDef(Copy(S, 1, DashPos - 1), 1);
-      BEnd := StrToIntDef(Copy(S, DashPos + 1, MaxInt), A);
-    end
-    else
-    begin
-      A := StrToIntDef(S, 1);
-      BEnd := A;
-    end;
+    { no selector -> all statements }
+    SetLength(Indices, Length(GStmts));
+    for I := 0 to High(Indices) do Indices[I] := I + 1;
   end;
-  if A < 1 then A := 1;
-  if BEnd > Length(GStmts) then BEnd := Length(GStmts);
-  if A > BEnd then Exit;
+  Count := Length(Indices);
+  if Options.GSLineFullMode and (not Options.JsonMode) then
+  begin
+    for J := 0 to Count - 1 do
+    begin
+      I := Indices[J];
+      if (I < 1) or (I > Length(GStmts)) then Continue;
+      WriteLn(Output, '--- ', GStmts[I - 1].SemanticPath, ' GS', I, ' ',
+        FileDisplay(GStmts[I - 1].FileIdx), ':', GStmts[I - 1].StartLine, ':',
+        GStmts[I - 1].StartCol, '-', GStmts[I - 1].EndLine, ':',
+        GStmts[I - 1].EndCol, ' ---');
+      WriteLn(Output, ExactStatementText(GStmts[I - 1].FileIdx,
+        GStmts[I - 1].StartLine, GStmts[I - 1].StartCol,
+        GStmts[I - 1].EndLine, GStmts[I - 1].EndCol));
+    end;
+    Exit;
+  end;
   if Options.JsonMode and (not Options.DecodeGSLineMode) then
   begin
     WriteLn('{');
@@ -8445,10 +10436,12 @@ begin
     WriteLn('  "tool_version": "', FPCAUDIT_VERSION, '",');
     WriteLn('  "parser_version": ', FPCAUDIT_PARSER_VERSION, ',');
     WriteLn('  "selector": "', JsonEscape(Sel), '",');
-    WriteLn('  "count": ', BEnd - A + 1, ',');
+    WriteLn('  "count": ', Count, ',');
     WriteLn('  "statements": [');
-    for I := A to BEnd do
+    for J := 0 to Count - 1 do
     begin
+      I := Indices[J];
+      if (I < 1) or (I > Length(GStmts)) then Continue;
       BIdx := GStmts[I - 1].BlockIdx;
       Write('    {"path":"', JsonEscape(GStmts[I - 1].SemanticPath),
         '","gs":', I, ',"file":"', JsonEscape(FileDisplay(GStmts[I - 1].FileIdx)),
@@ -8467,7 +10460,7 @@ begin
       Write(',"context":"', JsonEscape(GStmts[I - 1].Context),
         '","text":"', JsonEscape(GStmts[I - 1].Text),
         '","inactive":', JsonBool(GStmts[I - 1].Inactive), '}');
-      if I < BEnd then WriteLn(',') else WriteLn;
+      if J < Count - 1 then WriteLn(',') else WriteLn;
     end;
     WriteLn('  ]');
     WriteLn('}');
@@ -8475,8 +10468,10 @@ begin
   end;
   if not Options.DecodeGSLineMode then
     WriteLn(Output, 'Path                                     GS#   Line          Container                 Statement');
-  for I := A to BEnd do
+  for J := 0 to Count - 1 do
   begin
+    I := Indices[J];
+    if (I < 1) or (I > Length(GStmts)) then Continue;
     if GStmts[I - 1].EndLine > GStmts[I - 1].StartLine then
       Loc := 'L ' + IntToStr(GStmts[I - 1].GlobalLine) + '-' +
              IntToStr(GlobalLineOf(GStmts[I - 1].FileIdx, GStmts[I - 1].EndLine))
@@ -8504,6 +10499,121 @@ begin
     ((T[2] = 'S') or (T[2] = 's')) and
     (T[3] >= '0') and (T[3] <= '9');
 end;
+
+function StripGSPrefix(const S: string): string;
+begin
+  Result := Trim(S);
+  if IsGSPrefix(Result) then Result := Trim(Copy(Result, 3, MaxInt));
+end;
+
+function NormalizeGSRangeSpec(const S: string): string;
+var T: string; P: Integer;
+begin
+  T := Trim(S);
+  P := Pos('-', T);
+  if P > 0 then
+    Result := StripGSPrefix(Copy(T, 1, P - 1)) + '-' +
+              StripGSPrefix(Copy(T, P + 1, MaxInt))
+  else
+    Result := StripGSPrefix(T);
+end;
+var
+CfgJournalEnabled: Boolean;
+CfgJournalMaxEntries: Integer;
+  CfgJournalMaxSizeBytes: Int64;
+CfgJournalFile: string;
+CfgBaselineCompare: Boolean;
+  CfgStrictDefault: Boolean;
+  CfgAllowGline: Boolean;
+  CfgAllowGSNumber: Boolean;
+  ForceRawLine: Boolean;
+  ForceGSNumber: Boolean;
+ExplicitConfig: string;
+NoUndo: Boolean;
+{ Internal defaults are always used; config files only override them. No file
+  is ever written by fpctools for configuration. }
+function ConfigBool(const Val: string): Boolean;
+begin
+  Result := SameText(Val, 'true') or (Val = '1');
+end;
+
+procedure ApplyConfigFile(const P: string);
+var
+  SL: TStringList;
+  I, Eq: Integer;
+  Section, Key, Val, Low: string;
+begin
+  if (P = '') or (not FileExists(P)) then Exit;
+  SL := TStringList.Create;
+  try
+    try SL.LoadFromFile(P); except Exit; end;
+    Section := '';
+    for I := 0 to SL.Count - 1 do
+    begin
+      Low := Strip(SL[I], ' ' + #9);
+      if (Low = '') or (Low[1] = ';') or (Low[1] = '#') then Continue;
+      if (Low[1] = '[') and (Low[Length(Low)] = ']') then
+      begin
+        Section := LowerAscii(Copy(Low, 2, Length(Low) - 2));
+        Continue;
+      end;
+      Eq := NextSepPos(Low, '=', 1);
+      if Eq = 0 then Continue;
+      Key := LowerAscii(Strip(Copy(Low, 1, Eq - 1), ' ' + #9));
+      Val := Strip(Copy(Low, Eq + 1, MaxInt), ' ' + #9);
+      if Section = 'journal' then
+      begin
+        if Key = 'enabled' then CfgJournalEnabled := ConfigBool(Val);
+        if Key = 'max_entries' then CfgJournalMaxEntries := MaxIntVal(0, StrToIntDef(Val, CfgJournalMaxEntries));
+        if Key = 'max_size_mb' then CfgJournalMaxSizeBytes := Int64(MaxIntVal(0, StrToIntDef(Val, Integer(CfgJournalMaxSizeBytes div (1024 * 1024))))) * 1024 * 1024;
+        if Key = 'file' then if Val <> '' then CfgJournalFile := Val;
+      end
+      else if Section = 'verify' then
+      begin
+        if Key = 'baseline_compare' then CfgBaselineCompare := ConfigBool(Val);
+      end
+      else if Section = 'diagnostics' then
+      begin
+        if Key = 'strict_by_default' then CfgStrictDefault := ConfigBool(Val);
+      end
+      else if Section = 'targets' then
+      begin
+        if Key = 'allow_gline' then CfgAllowGline := ConfigBool(Val);
+        if Key = 'allow_gs_number' then CfgAllowGSNumber := ConfigBool(Val);
+      end;
+    end;
+  finally
+    SL.Free;
+  end;
+end;
+
+procedure LoadConfig;
+begin
+  CfgJournalEnabled := True;
+  CfgJournalMaxEntries := 100;
+  CfgJournalMaxSizeBytes := 100 * 1024 * 1024;
+  CfgJournalFile := '.fpaudit.journal';
+  CfgBaselineCompare := True;
+  CfgStrictDefault := False;
+  CfgAllowGline := True;
+  CfgAllowGSNumber := True;
+  { Global config next to the executable, then local config in the current
+    directory. Both are loaded when cwd is the exe directory; local wins. }
+  ApplyConfigFile(ExtractFilePath(ParamStr(0)) + 'fpctools.ini');
+  ApplyConfigFile(IncludeTrailingPathDelimiter(GetCurrentDir) + '.fpctools.ini');
+  ApplyConfigFile(ExplicitConfig);
+end;
+
+function IsSemanticEditTarget(const S: string): Boolean;
+begin
+  Result := IsGSPrefix(S) or (Pos('.', S) > 0);
+end;
+
+function LooksLikeFlagText(const S: string): Boolean;
+begin
+  Result := Copy(Trim(S), 1, 2) = '--';
+end;
+
 
 function LooksLikePascalFilePath(const S: string): Boolean;
 var L, Ext: string; P: Integer;
@@ -8540,7 +10650,7 @@ begin
   else
     Exit;
   P := GStmts[N - 1].Path;
-  Slash := LastDelimiter('/', P);
+  Slash := LastSepPos(P, '/', 1);
   if Slash > 0 then
   begin
     Index1 := StrToIntDef(Copy(P, Slash + 1, MaxInt), 0);
@@ -8665,8 +10775,7 @@ begin
     J := ResolveBlockTargetToIndex(Targets[I]);
     if J < 0 then
     begin
-      WriteLn(ErrOutput, 'Block target not found: ', Targets[I]);
-      Halt(1);
+      ErrHalt('Block target not found: ' + Targets[I]);
     end;
     Tmp := -1;
     for K := 0 to High(IdxList) do
@@ -8735,14 +10844,77 @@ end;
 function ResolveTargetToLines(const Target: string; AfterMode: Boolean;
   out StartLn, EndLn: Integer): Boolean;
 var
-  BIdx, Ln: Integer;
+  BIdx, Ln, N, K: Integer;
   BM: TBlockMatch;
+  function SetGSEditVars(Index: Integer): Boolean;
+  begin
+    StartLn := GStmts[Index - 1].StartLine;
+    EndLn := GStmts[Index - 1].EndLine;
+    EditFileIdx := GStmts[Index - 1].FileIdx;
+    Result := True;
+  end;
 begin
   Result := False;
   StartLn := 0;
-  EndLn := 0;
-  if Target = '' then Exit;
+  { Whole-file sentinel targets, resolved once files are loaded. }
+  if Target = '$FILESTART' then
+  begin
+    StartLn := 1;
+    EndLn := 1;
+    EditFileIdx := 0;
+    Exit(True);
+  end;
+  if Target = '$FILEEND' then
+  begin
+    StartLn := Length(State.Files[0].Lines) + 1;
+    EndLn := StartLn;
+    EditFileIdx := 0;
+    Exit(True);
+  end;
+  if Target = '$FILEALL' then
+  begin
+    StartLn := 1;
+    EndLn := Length(State.Files[0].Lines);
+    EditFileIdx := 0;
+    Exit(True);
+  end;
 
+  { GS numbers and semantic paths resolve to the statement's physical line span. }
+  if IsGSPrefix(Target) and (not CfgAllowGSNumber) and (not ForceGSNumber) then
+  begin
+    WriteLn(ErrOutput, TAG_ERROR + 'Bare GS<n> edit targets are disabled by [targets] allow_gs_number=false.');
+    ErrHalt(TAG_ADVICE + 'Use the semantic path printed by -gsline, or pass --use-gs-number to override.');
+  end;
+  if IsGSPrefix(Target) then
+  begin
+    if Length(GStmts) = 0 then BuildGlobalStmtMap;
+    N := StrToIntDef(Trim(Copy(Target, 3, MaxInt)), 0);
+    if (N >= 1) and (N <= Length(GStmts)) then
+      Result := SetGSEditVars(N);
+  end
+  else
+  begin
+    if Length(GStmts) = 0 then BuildGlobalStmtMap;
+    K := FindGSSemanticPathIndex(Target);
+    if K > 0 then
+      Result := SetGSEditVars(K);
+  end;
+  if Result then
+  begin
+    if AfterMode then
+    begin
+      StartLn := EndLn + 1;
+      EndLn := StartLn;
+    end;
+    Exit;
+  end;
+
+  if (not CfgAllowGline) and (not ForceRawLine) and (not FromSemanticTarget) and
+     ((Pos('-', Target) > 0) or TryStrToInt(Target, Ln)) then
+  begin
+    WriteLn(ErrOutput, TAG_ERROR + 'Numeric line edit targets are disabled by [targets] allow_gline=false.');
+    ErrHalt(TAG_ADVICE + 'Use -gsline to get a semantic path, or pass --raw-line for a deliberate raw-line edit.');
+  end;
   if (Pos('-', Target) > 0) and
      TryStrToInt(Copy(Target, 1, Pos('-', Target) - 1), Ln) then
   begin
@@ -8766,6 +10938,8 @@ begin
     begin
       StartLn := BM.MatchLine;
       EndLn := BM.MatchLine;
+      EditFileIdx := BM.MatchFileIdx;
+      LastEditTarget := 'token ' + Target;
       Result := True;
     end
     else
@@ -8775,9 +10949,13 @@ begin
       begin
         StartLn := State.LogicBlocks[BIdx].StartLine;
         EndLn := State.LogicBlocks[BIdx].EndLine;
+        EditFileIdx := State.LogicBlocks[BIdx].FileIdx;
+        LastEditTarget := '#' + IntToStr(State.LogicBlocks[BIdx].Id) + ' ' +
+          LogicBlockTypeTag(State.LogicBlocks[BIdx].Kind) + ' ' +
+          State.LogicBlocks[BIdx].LabelText;
         Result := True;
       end;
-    end;
+  end;
   end;
 
   if Result and AfterMode then
@@ -8792,9 +10970,12 @@ procedure WriteLinesToFile(const Path: string; const L: TStringArray);
 var
   F: TFileStream;
   I: Integer;
-  Tmp: string;
+  Tmp, TmpPath: string;
+  Ok: Boolean;
 begin
-  F := TFileStream.Create(Path, fmCreate);
+  TmpPath := Path + '.fpctools.tmp';
+  Ok := False;
+  F := TFileStream.Create(TmpPath, fmCreate);
   try
     for I := 0 to High(L) do
     begin
@@ -8802,20 +10983,48 @@ begin
       if Length(Tmp) > 0 then
         F.WriteBuffer(Tmp[1], Length(Tmp));
     end;
+    Ok := True;
   finally
     F.Free;
   end;
+  if not Ok then begin SysUtils.DeleteFile(TmpPath); Exit; end;
+  if FileExists(Path) then SysUtils.DeleteFile(Path);
+  if not SysUtils.RenameFile(TmpPath, Path) then
+  begin
+    { Best-effort fallback: try direct write if rename failed.
+      Keep TmpPath until the fallback write succeeds so the new
+      content is not lost if the direct write raises. }
+    F := TFileStream.Create(Path, fmCreate);
+    try
+      for I := 0 to High(L) do
+      begin
+        Tmp := L[I] + LineEnding;
+        if Length(Tmp) > 0 then
+          F.WriteBuffer(Tmp[1], Length(Tmp));
+      end;
+    finally
+      F.Free;
+    end;
+    SysUtils.DeleteFile(TmpPath);
+  end;
+  InvalidateSrcFileCache(Path);
+  if Options.TargetFile <> '' then
+    SysUtils.DeleteFile(GetCacheFilePath);
 end;
 
 { --- indentation beautifier helpers (v2.5.3) --- }
 function IndentClosingLine(const S: string): Boolean;
-var T: string;
+var
+  T: string;
+  function Kw(const W: string): Boolean;
+  begin
+    Result := (Copy(T, 1, Length(W)) = W) and
+      ((Length(T) = Length(W)) or
+       (not (T[Length(W) + 1] in ['a'..'z', 'A'..'Z', '0'..'9', '_'])));
+  end;
 begin
-  T := S; while (Length(T) > 0) and ((T[1] = ' ') or (T[1] = #9)) do Delete(T, 1, 1); T := LowerCase(T);
-
-  Result := (Copy(T, 1, 3) = 'end') or (Copy(T, 1, 5) = 'until') or
-            (Copy(T, 1, 4) = 'else') or (Copy(T, 1, 7) = 'finally') or
-            (Copy(T, 1, 6) = 'except');
+  T := LowerCase(Trim(S));
+  Result := Kw('end') or Kw('until') or Kw('else') or Kw('finally') or Kw('except');
 end;
 
 function IndentLevelFor(LineNo: Integer; const S: string): Integer;
@@ -8880,7 +11089,7 @@ begin
       if Level < 0 then Level := 0;
       Tmp := '';
       for P := 1 to Level * Options.IndentSize do Tmp := Tmp + ' ';
-      while (Length(S) > 0) and ((S[1] = ' ') or (S[1] = #9)) do Delete(S, 1, 1);
+      S := Strip(S, ' ' + #9);
       NewLines[I] := Tmp + S;
       S := Lines[I];
     end;
@@ -8965,6 +11174,7 @@ end;
 var
 I, RootIdx, ExitCode: Integer;
 Param, Spec, BadTok, OptVal, RootNorm: string;
+CurCliCmd: TCliCmd;
 RootCtx: TParseContext;
 BM: TBlockMatch;
 TopCond: TCondIfItem;
@@ -8986,11 +11196,26 @@ UsedCnt: Integer;
 UnusedCnt: Integer;
 AmbigCnt: Integer;
 NeedCnt: Integer;
-TmpPath: string;
-TmpNorm: string;
-TmpIdx: Integer;
+
 TmpCtx: TParseContext;
-VCode: Integer;
+
+BaselineExitCode: Integer;
+Journal: array of TJournalEntry;
+UndoMode: Boolean;
+RollbackMode: Boolean;
+LastJournalSeq: Integer;
+JournalNote: string;
+VerifyScopeMode: Boolean;
+VerifyScopeTarget: string;
+VerifyScopeFile: string;
+JournalCmd: string;
+  JournalBlockQuery: string;
+RestoreMode: Boolean;
+RewindMode: Boolean;
+ReplayMode: Boolean;
+UndoEntryMode: Boolean;
+JournalArg: Integer;
+ForceJournal: Boolean;
 MismatchCnt: Integer;
 SkipLine: Boolean;
 L: string;
@@ -9011,24 +11236,7 @@ begin
 end;
 
 
-procedure AddIncSearchPaths(const RawPaths: string);
-var
-  S: string;
-  StartP, I: Integer;
-begin
-  S := Trim(RawPaths);
-  if S = '' then Exit;
-  StartP := 1;
-  for I := 1 to Length(S) + 1 do
-  begin
-    if (I > Length(S)) or (S[I] = ';') then
-    begin
-      if I > StartP then
-        AddIncSearchPath(Copy(S, StartP, I - StartP));
-      StartP := I + 1;
-    end;
-  end;
-end;
+
 
 procedure AddIncSearchPathsRelative(const RawPaths, BaseDir: string);
 var
@@ -9121,43 +11329,10 @@ begin
 end;
 
 
-function BytePosSuffix(FileIdx, StartLine, EndLine: Integer; ForwardOnly: Boolean): string;
-begin
-  Result := '';
-  if not Options.ShowByteOffsets then Exit;
-  if ForwardOnly then
-    Result := ' (byte ' + IntToStr(GetFileByteOffset(FileIdx, StartLine, 1)) + ')'
-  else
-    Result := ' (bytes ' + IntToStr(GetFileByteOffset(FileIdx, StartLine, 1)) + '-' +
-      IntToStr(GetLineEndByteOffset(FileIdx, EndLine)) + ')';
-end;
 
 
-function CmdLineHasWarnUnused: Boolean;
 
-var
 
-  I: Integer;
-
-  P: string;
-
-begin
-
-  Result := False;
-
-  for I := 1 to ParamCount do
-
-  begin
-
-    P := LowerCase(ParamStr(I));
-
-    if (P = '--warn-unused') or (P = '--heuristics') then
-
-      Exit(True);
-
-  end;
-
-end;
 
 
 
@@ -9201,158 +11376,29 @@ begin
 end;
 
 
-function FormatFlowExprStringCommon(const S: string; AsItem: Boolean): string;
-var Callee, ArgsS, Tail: string;
-begin
-  if TryExtractSimpleCall(S, Callee, ArgsS, Tail) then
-    Result := FormatFlowCallString(Callee, ArgsS, AsItem)
-  else
-    Result := QuoteFlowDataLiteral(S);
-end;
-
-
-function FormatFlowExprString(const S: string): string;
-begin
-  Result := FormatFlowExprStringCommon(S, False);
-end;
-
-
-function FormatFlowExprStringAsItem(const S: string): string;
-begin
-  Result := FormatFlowExprStringCommon(S, True);
-end;
 
 
 
-function FormatRoutineFlow(const Kind, Name, RetType: string; const Params: TUsageItemArray; Terminate: Boolean): string;
-var
-  I: Integer;
-  Parts: string;
-  K: string;
-begin
-  Parts := '';
-  for I := 0 to High(Params) do
-  begin
-    if Parts <> '' then Parts := Parts + ', ';
-    if Trim(Params[I].Detail) <> '' then
-      Parts := Parts + Params[I].Name + ':' + Trim(Params[I].Detail)
-    else
-      Parts := Parts + Params[I].Name;
-  end;
-  K := LowerCase(Trim(Kind));
-  Result := K + ' ' + Trim(Name);
-  if (K = 'function') and (Trim(RetType) <> '') then
-    Result := Result + ':' + Trim(RetType);
-  if Parts <> '' then
-    Result := Result + ' has ' + Parts;
-  if Terminate then
-  begin
-    if Parts <> '' then
-      Result := Result + ';~'
-    else
-      Result := Result + ';~';
-  end;
-end;
 
 
-function FormatUsageFlow(const Item: TUsageItem): string;
-var N, D, Callee, Args, Target, Rhs, FlowArgs, FlowRhs: string;
-  P: Integer;
-  Parts: TStringArray;
-  I: Integer;
-begin
-  N := Trim(Item.Name);
-  D := Trim(Item.Detail);
-  if Copy(LowerCase(N), 1, 5) = 'call ' then
-  begin
-    Callee := Trim(Copy(N, 6, MaxInt));
-    P := Pos(': ', Callee);
-    if P > 0 then
-    begin
-      Args := Trim(Copy(Callee, P + 2, MaxInt));
-      Callee := Trim(Copy(Callee, 1, P - 1));
-    end
-    else
-      Args := '';
-    Result := FlowCallHead(Callee);
-    if Args <> '' then
-    begin
-      Parts := SplitTopLevelCSV(Args);
-      FlowArgs := '';
-      for I := 0 to High(Parts) do
-      begin
-        if I > 0 then FlowArgs := FlowArgs + ', ';
-        FlowArgs := FlowArgs + FormatFlowExprStringAsItem(Parts[I]);
-      end;
-      Result := Result + ' has ' + FlowArgs + ';~'
-    end
-    else
-      Result := Result + ';~';
-    Exit;
-  end;
-  P := Pos(' := ', N);
-  if P > 0 then
-  begin
-    Target := Trim(Copy(N, 1, P - 1));
-    Rhs := Trim(Copy(N, P + 4, MaxInt));
-    FlowRhs := FormatFlowExprString(Rhs);
-    Result := Target + ' is ' + FlowRhs + ';~';
-    Exit;
-  end;
-  if D <> '' then
-  begin
-    if (LowerCase(D) = 'read') or (LowerCase(D) = 'write') then
-      Result := N + ' has ' + D + ';~'
-    else
-      Result := N + ': ' + D + ';~';
-  end
-  else
-    Result := N + ';~';
-end;
 
 
-function GetFileByteOffset(FileIdx, LineNum, ColNum: Integer): Int64;
-var
-  LineIdx: Integer;
-  C: Integer;
-begin
-  Result := -1;
-  if (FileIdx < 0) or (FileIdx >= Length(State.Files)) then Exit;
-  if (LineNum < 1) or (LineNum > Length(State.Files[FileIdx].Lines)) then Exit;
-  if (LineNum - 1 >= Length(State.Files[FileIdx].LineOffsets)) then Exit;
-  LineIdx := LineNum - 1;
-  C := ColNum;
-  if C < 1 then C := 1;
-  // 0-based raw byte offset in file content
-  Result := Int64(State.Files[FileIdx].LineOffsets[LineIdx] - 1) + Int64(C - 1);
-end;
 
 
-function GetLineEndByteOffset(FileIdx, LineNum: Integer): Int64;
-var
-  LineIdx: Integer;
-begin
-  Result := -1;
-  if (FileIdx < 0) or (FileIdx >= Length(State.Files)) then Exit;
-  if (LineNum < 1) or (LineNum > Length(State.Files[FileIdx].Lines)) then Exit;
-  LineIdx := LineNum - 1;
-  if (LineIdx + 1 < Length(State.Files[FileIdx].LineOffsets)) then
-    Result := Int64(State.Files[FileIdx].LineOffsets[LineIdx + 1] - 1) - 1
-  else
-    Result := Int64(State.Files[FileIdx].FileSize) - 1;
-  if Result < -1 then Result := -1;
-end;
 
 
-function IsSimpleScalarTypeName(const T: string): Boolean;
-var L: string;
-begin
-  L := LowerCase(Trim(T));
-  Result := (L='byte') or (L='shortint') or (L='word') or (L='smallint') or (L='integer') or
-    (L='longint') or (L='cardinal') or (L='longword') or (L='int64') or (L='qword') or
-    (L='char') or (L='ansichar') or (L='widechar') or (L='boolean') or (L='real') or
-    (L='single') or (L='double') or (L='extended') or (L='currency');
-end;
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 procedure LoadLazarusProjectIncludePaths(const ProjectFile: string);
@@ -9405,106 +11451,21 @@ begin
 end;
 
 
-function QuoteFlowDataLiteral(const S: string): string;
-var T: string;
-begin
-  T := Trim(S);
-  if IsQuotedLiteral(T) then
-  begin
-    Result := T;
-    Exit;
-  end;
-  if IsNumericLiteralText(T) then
-  begin
-    if (Pos('.', T) > 0) or (Pos('e', LowerCase(T)) > 0) then
-      Result := '''' + T + ''':real'
-    else
-      Result := '''' + T + ''':integer';
-  end
-  else
-    Result := T;
-end;
-
-
-function QuoteFlowDataLiteralTyped(const S, TypeHint: string): string;
-var T, TH: string;
-begin
-  Result := QuoteFlowDataLiteral(S);
-  T := Trim(S);
-  TH := Trim(TypeHint);
-  if (TH = '') or (not IsNumericLiteralText(T)) then Exit;
-  { keep real literals as real unless hint explicitly real }
-  if (Pos('.', T) > 0) or (Pos('e', LowerCase(T)) > 0) then
-  begin
-    Result := '''' + T + ''':real';
-    Exit;
-  end;
-  Result := '''' + T + ''':' + TH;
-end;
-
-
-function RoutineUsesDeclaredName(const R: TRoutineInfo; const DeclName: string): Boolean;
-var
-  I, P: Integer;
-  CallName: string;
-begin
-  Result := False;
-  for I := 0 to High(R.Vars) do
-    if UsageRefersToName(R.Vars[I].Name, DeclName) then Exit(True);
-  for I := 0 to High(R.Assigns) do
-    if UsageRefersToName(R.Assigns[I].Name, DeclName) then Exit(True);
-  for I := 0 to High(R.Calls) do
-  begin
-    CallName := R.Calls[I].Name;
-    if Copy(CallName, 1, 5) = 'call ' then
-      CallName := Copy(CallName, 6, MaxInt);
-    P := Pos(':', CallName);
-    if P > 0 then CallName := Copy(CallName, 1, P - 1);
-    P := Pos(' ', CallName);
-    if P > 0 then CallName := Copy(CallName, 1, P - 1);
-    if UsageRefersToName(CallName, DeclName) then Exit(True);
-  end;
-end;
 
 
 
 
 
-procedure RunHeuristicChecks;
-var
-  I, J: Integer;
-  R: TRoutineInfo;
-  Decl: TUsageItem;
-  DFile, DLine, DCol: Integer;
-begin
-  for I := 0 to High(State.Routines) do
-  begin
-    R := State.Routines[I];
-    { Parameters are often intentionally unused (callbacks/interfaces/overrides); skip to reduce noise. }
-    for J := 0 to High(R.Locals) do
-    begin
-      Decl := R.Locals[J];
-      if not RoutineUsesDeclaredName(R, Decl.Name) then
-      begin
-        if Length(Decl.Sites) > 0 then
-        begin
-          DFile := Decl.Sites[0].FileIdx; DLine := Decl.Sites[0].Line; DCol := 1;
-        end
-        else
-        begin
-          DFile := R.FileIdx; DLine := R.StartLine; DCol := 1;
-        end;
-        AddDiagnostic(DFile, DLine, DCol, EXIT_BIT_WARNING,
-          'Possibly unused local variable "' + Decl.Name + '" in ' + R.Kind + ' ' + R.Name);
-      end;
-    end;
-  end;
-end;
+
+
+
+
+
+
+
 
 { --strict: surface places where the analysis is deliberately heuristic.
   These are warnings (bit 16), so a CI gate requiring ExitMask 0 will fail. }
-
-function IsDeclaredSymbol(const Name: string): Boolean; forward;
 procedure RunStrictChecks;
 var
   I, J, P, BasePos, Reported: Integer;
@@ -9538,7 +11499,7 @@ begin
       if P > 0 then CallName := Trim(Copy(CallName, 1, P - 1));
       P := Pos(' ', CallName);
       if P > 0 then CallName := Trim(Copy(CallName, 1, P - 1));
-      BasePos := LastDelimiter('.', CallName);
+      BasePos := LastSepPos(CallName, '.', 1);
       if BasePos > 0 then Base := Copy(CallName, BasePos + 1, MaxInt) else Base := CallName;
       if (Base = '') or (Pos('.', CallName) > 0) or IsDeclaredSymbol(Base) or IsSysRoutineName(Base) then
         Continue;
@@ -9572,6 +11533,7 @@ begin
       'Strict check: unresolved-call warnings truncated at 100');
 
   { Bare procedure calls without parentheses (e.g. MissingRoutine;) }
+  Reported := 0;
   for I := 0 to High(State.Files) do
   begin
     for J := 0 to High(State.Files[I].Tokens) - 1 do
@@ -9637,7 +11599,7 @@ begin
         end;
       end;
       CallName := State.Files[I].Tokens[J].Text;
-      BasePos := LastDelimiter('.', CallName);
+      BasePos := LastSepPos(CallName, '.', 1);
       if BasePos > 0 then Base := Copy(CallName, BasePos + 1, MaxInt) else Base := CallName;
       if (Base = '') or (Pos('.', CallName) > 0) or IsDeclaredRoutineName(Base) or IsSysRoutineName(Base) then Continue;
       if Reported >= 100 then Break;
@@ -9673,252 +11635,30 @@ begin
 end;
 
 
-function TryResolveIncCandidate(const BaseDir, CleanName: string): string;
-var
-  Cand: string;
-begin
-  Result := '';
-  if CleanName = '' then Exit;
-  if (BaseDir <> '') and (not (CleanName[1] in ['\', '/'])) and
-     ((Length(CleanName) < 2) or (CleanName[2] <> ':')) then
-    Cand := IncludeTrailingPathDelimiter(BaseDir) + CleanName
-  else
-    Cand := CleanName;
-  if FileExists(Cand) then
-    Exit(NormalizePath(Cand));
-  if (ExtractFileExt(CleanName) = '') and FileExists(Cand + '.inc') then
-    Exit(NormalizePath(Cand + '.inc'));
-end;
 
 
-function TypeHasSummary(const TD: TTypeDecl): string;
-var
-  I: Integer;
-  FieldsS, PropsS, MethS, D, N, Tn: string;
-  First: Boolean;
-
-  procedure AddPart(var Acc: string; const Part: string; var IsFirst: Boolean);
-  begin
-    if Part = '' then Exit;
-    if not IsFirst then Acc := Acc + ', ';
-    Acc := Acc + Part;
-    IsFirst := False;
-  end;
-begin
-  Result := '';
-  FieldsS := ''; PropsS := ''; MethS := '';
-  First := True;
-  for I := 0 to High(TD.Fields) do
-  begin
-    D := Trim(TD.Fields[I].Detail);
-    if ExtractPropNameType(D, N, Tn) then
-    begin
-      if Tn <> '' then AddPart(PropsS, N + ' ' + Tn, First)
-      else AddPart(PropsS, N, First);
-    end
-    else
-    begin
-      if D <> '' then AddPart(FieldsS, TD.Fields[I].Name + ' ' + D, First)
-      else AddPart(FieldsS, TD.Fields[I].Name, First);
-    end;
-  end;
-  { rebuild with separate first flags per section - simpler approach }
-  FieldsS := ''; PropsS := ''; MethS := '';
-  First := True;
-  for I := 0 to High(TD.Fields) do
-  begin
-    D := Trim(TD.Fields[I].Detail);
-    if ExtractPropNameType(D, N, Tn) then Continue;
-    if D <> '' then AddPart(FieldsS, TD.Fields[I].Name + ':' + D, First)
-    else AddPart(FieldsS, TD.Fields[I].Name, First);
-  end;
-  First := True;
-  for I := 0 to High(TD.Fields) do
-  begin
-    D := Trim(TD.Fields[I].Detail);
-    if not ExtractPropNameType(D, N, Tn) then Continue;
-    if Tn <> '' then AddPart(PropsS, N + ':' + Tn, First)
-    else AddPart(PropsS, N, First);
-  end;
-  First := True;
-  for I := 0 to High(TD.Methods) do
-    AddPart(MethS, ExtractMethodName(TD.Methods[I].Detail, TD.Methods[I].Name), First);
-
-  Result := '';
-  if FieldsS <> '' then Result := 'fields ' + FieldsS;
-  if PropsS <> '' then
-  begin
-    if Result <> '' then Result := Result + '  ';
-    Result := Result + 'props ' + PropsS;
-  end;
-  if MethS <> '' then
-  begin
-    if Result <> '' then Result := Result + '  ';
-    Result := Result + 'methods ' + MethS;
-  end;
-end;
-
-function UsageRefersToName(const UsageName, DeclName: string): Boolean;
-var
-  U, D: string;
-  L: Integer;
-begin
-  U := Trim(UsageName);
-  D := Trim(DeclName);
-  Result := False;
-  if (U = '') or (D = '') then Exit;
-  L := Length(D);
-  if Length(U) < L then Exit;
-  if not SameText(Copy(U, 1, L), D) then Exit;
-  if Length(U) = L then Exit(True);
-  if U[L + 1] in [':', '.', '[', ' ', #9, ',', ')', ']', ';', '+', '-', '*', '/', '=', '<', '>', '@', '^'] then
-    Result := True;
-end;
 
 
-function IsQuotedLiteral(const T: string): Boolean;
-begin
-  Result := (Length(T) >= 2) and ((T[1] = '''') or (T[1] = '"'));
-end;
 
 
-function IsNumericLiteralText(const T: string): Boolean;
-var I: Integer; HasDot: Boolean;
-begin
-  Result := False;
-  if T = '' then Exit;
-  I := 1;
-  if T[1] = '-' then Inc(I);
-  if I > Length(T) then Exit;
-  HasDot := False;
-  while I <= Length(T) do
-  begin
-    if T[I] in ['0'..'9'] then
-    begin
-      Inc(I);
-      Continue;
-    end;
-    if (T[I] = '.') and (not HasDot) then
-    begin
-      HasDot := True;
-      Inc(I);
-      Continue;
-    end;
-    Exit;
-  end;
-  Result := True;
-end;
 
 
-function TryExtractSimpleCall(const S: string; out Callee, ArgsS, Tail: string): Boolean;
-var P, Depth, I: Integer; InStr: Boolean; C: Char;
-begin
-  Result := False;
-  Callee := ''; ArgsS := ''; Tail := '';
-  // Callee: identifier chars
-  P := 1;
-  if P > Length(S) then Exit;
-  if not (S[P] in ['A'..'Z','a'..'z','_']) then Exit;
-  while (P <= Length(S)) and (S[P] in ['A'..'Z','a'..'z','0'..'9','_','.']) do Inc(P);
-  Callee := Copy(S, 1, P - 1);
-  // skip spaces
-  while (P <= Length(S)) and (S[P] in [' ', #9]) do Inc(P);
-  if (P > Length(S)) or (S[P] <> '(') then Exit;
-  Inc(P); // skip '('
-  Depth := 1; InStr := False;
-  I := P;
-  while (I <= Length(S)) and (Depth > 0) do
-  begin
-    C := S[I];
-    if InStr then
-    begin
-      if C = '''' then InStr := False;
-      Inc(I);
-      Continue;
-    end;
-    if C = '''' then
-    begin
-      InStr := True;
-      Inc(I);
-      Continue;
-    end;
-    if C = '(' then Inc(Depth)
-    else if C = ')' then
-    begin
-      Dec(Depth);
-      if Depth = 0 then Break;
-    end;
-    Inc(I);
-  end;
-  if Depth <> 0 then Exit;
-  ArgsS := Copy(S, P, I - P);
-  Inc(I); // skip ')'
-  Tail := Trim(Copy(S, I, MaxInt));
-  Result := True;
-end;
 
 
-function FormatFlowCallString(const Callee, ArgsS: string; CloseAsItem: Boolean): string;
-begin
-  Result := FlowCallHead(Callee) + ArgsS + ')';
-end;
 
 
-function FlowCallHead(const Callee: string): string;
-begin
-  Result := Callee + '(';
-end;
 
 
-function SplitTopLevelCSV(const S: string): TStringArray;
-var I, Depth: Integer; InStr: Boolean; C: Char; Cur: string;
-begin
-  Result := nil;
-  Cur := '';
-  Depth := 0; InStr := False;
-  I := 1;
-  while I <= Length(S) do
-  begin
-    C := S[I];
-    if InStr then
-    begin
-      Cur := Cur + C;
-      if C = '''' then
-      begin
-        if (I < Length(S)) and (S[I+1] = '''') then
-        begin
-          Cur := Cur + S[I+1]; Inc(I);
-        end
-        else InStr := False;
-      end;
-      Inc(I); Continue;
-    end;
-    if C = '''' then
-    begin
-      InStr := True; Cur := Cur + C; Inc(I); Continue;
-    end;
-    if C = '(' then
-    begin
-      Inc(Depth); Cur := Cur + C; Inc(I); Continue;
-    end;
-    if C = ')' then
-    begin
-      Dec(Depth); Cur := Cur + C; Inc(I); Continue;
-    end;
-    if (C = ',') and (Depth = 0) then
-    begin
-      SetLength(Result, Length(Result) + 1);
-      Result[High(Result)] := Trim(Cur);
-      Cur := ''; Inc(I); Continue;
-    end;
-    Cur := Cur + C; Inc(I);
-  end;
-  if Trim(Cur) <> '' then
-  begin
-    SetLength(Result, Length(Result) + 1);
-    Result[High(Result)] := Trim(Cur);
-  end;
-end;
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -9989,7 +11729,9 @@ begin
     (L = 'padl') or (L = 'padr') or
     { files }
     (L = 'fileexists') or (L = 'directoryexists') or (L = 'filegetattr') or
-    (L = 'filesetattr') or (L = 'deletedfile') or (L = 'findfirst') or
+    (L = 'filesetattr') or (L = 'deletefile') or (L = 'deletedfile') or
+    (L = 'assignfile') or (L = 'rewrite') or (L = 'closefile') or
+    (L = 'executeprocess') or (L = 'findfirst') or
     (L = 'findnext') or (L = 'findclose') or (L = 'sysutils.findclose') or
     (L = 'expandfilename') or (L = 'expandfilenametounix') or
     (L = 'includetrailingpathdelimiter') or (L = 'excludetrailingpathdelimiter') or
@@ -10038,25 +11780,9 @@ end;
 
 
 
-function ExtractPropNameType(const D: string; out N, Tn: string): Boolean;
-var P: Integer;
-begin
-  Result := False;
-  N := ''; Tn := '';
-  P := Pos(':', D);
-  if P <= 0 then Exit;
-  N := Trim(Copy(D, 1, P - 1));
-  Tn := Trim(Copy(D, P + 1, MaxInt));
-  Result := (N <> '');
-end;
 
-function ExtractMethodName(const Detail, Name: string): string;
-begin
-  if Detail <> '' then
-    Result := Name + ' ' + Detail
-  else
-    Result := Name;
-end;
+
+
 
 
 { Snapshot CLI flags into the pipeline options record. Called once, after
@@ -10077,6 +11803,7 @@ begin
   Options.AddInclude := AddInclude;
   Options.AddBlock := AddBlock;
   Options.ReadFullMode := ReadFullMode;
+  Options.ReadFullTarget := ReadFullTarget;
   Options.ReadFullLine := ReadFullLine;
   Options.FilterPattern := FilterPattern;
   Options.SearchInTarget := SearchInTarget;
@@ -10090,6 +11817,7 @@ begin
   Options.GlobalStmtsMode := GlobalStmtsMode;
   Options.LineToGSMode := LineToGSMode;
   Options.DecodeGSLineMode := DecodeGSLineMode;
+  Options.GSLineFullMode := GSLineFullMode;
   Options.GlobalLinesSpec := GlobalLinesSpec;
   Options.GlobalLineNum := GlobalLineNum;
   Options.OutFile := OutFile;
@@ -10165,23 +11893,17 @@ var
 begin
   if not BlockEditMode then Exit;
   if Trim(BlockEditMatch) = '' then
-  begin
-    WriteLn(ErrOutput, 'Block edit requires --match <fragment>');
-    Halt(1);
-  end;
+  ErrHalt('Block edit requires --match <fragment>');
   if Trim(BlockEditReplacement) = '' then
-  begin
-    WriteLn(ErrOutput, 'Block edit requires --with <replacement>');
-    Halt(1);
-  end;
+  ErrHalt('Block edit requires --with <replacement>');
   BM.BlockIdx := ResolveBlockTargetIndex(BlockEditTarget);
-  if BM.BlockIdx < 0 then
+  if (BM.BlockIdx < 0) or (BM.BlockIdx >= Length(State.LogicBlocks)) then
   begin
-    WriteLn(ErrOutput, 'Block edit target not found: ', BlockEditTarget);
-    Halt(1);
+    ErrHalt('Block edit target not found: ' + BlockEditTarget);
   end;
   B := State.LogicBlocks[BM.BlockIdx];
   EditFileIdx := B.FileIdx;
+  LastEditTarget := '#' + IntToStr(B.Id) + ' ' + LogicBlockTypeTag(B.Kind) + ' ' + B.LabelText;
   Hits := RunPascalTokenSearch(BlockEditMatch);
   Scoped := nil;
   N := 0;
@@ -10197,7 +11919,7 @@ begin
   if N = 0 then
   begin
     WriteLn(ErrOutput, 'No match for "', BlockEditMatch, '" in block ', BlockEditTarget);
-    Halt(1);
+    ErrHalt('  Hint: fragments are token-based; match a whole token (e.g. a quoted string literal), or use -replace-fragment with a GS path');
   end;
   if N > 1 then
   begin
@@ -10208,7 +11930,7 @@ begin
   StartLn := Scoped[0].StartLine;
   EndLn := Scoped[0].EndLine;
   ReplaceTarget := IntToStr(StartLn) + '-' + IntToStr(EndLn);
-  ReplaceText := StringReplace(BlockEditReplacement, '\n', LineEnding, [rfReplaceAll]);
+  ReplaceText := ApplyReplacementEscapes(BlockEditReplacement);
   DoReplace := True;
   DoDelete := False;
   DoInsert := False;
@@ -10223,15 +11945,9 @@ var
 begin
   if (not GlobalEditMode) and (not GlobalDeleteMode) then Exit;
   if Trim(BlockEditMatch) = '' then
-  begin
-    WriteLn(ErrOutput, 'Global edit requires --match <fragment>');
-    Halt(1);
-  end;
+  ErrHalt('Global edit requires --match <fragment>');
   if GlobalEditMode and (Trim(BlockEditReplacement) = '') then
-  begin
-    WriteLn(ErrOutput, 'Global edit requires --with <replacement>');
-    Halt(1);
-  end;
+  ErrHalt('Global edit requires --with <replacement>');
 
   Hits := RunPascalTokenSearch(BlockEditMatch);
   if Trim(Options.SearchInTarget) <> '' then
@@ -10240,7 +11956,7 @@ begin
   if N = 0 then
   begin
     WriteLn(ErrOutput, 'No match for "', BlockEditMatch, '" in connected files');
-    Halt(1);
+    ErrHalt('  Hint: fragments are token-based; match a whole token (e.g. a quoted string literal), or use -replace-fragment with a GS path');
   end;
   if N > 1 then
   begin
@@ -10259,7 +11975,7 @@ begin
   end
   else
   begin
-    ReplaceText := StringReplace(BlockEditReplacement, '\n', LineEnding, [rfReplaceAll]);
+  ReplaceText := ApplyReplacementEscapes(BlockEditReplacement);
     DoReplace := True;
     DoDelete := False;
   end;
@@ -10272,16 +11988,16 @@ var
   F, L: Integer;
 begin
   if (not EditGLineMode) and (not DeleteGLineMode) then Exit;
+  if (not CfgAllowGline) and (not ForceRawLine) then
+  begin
+    ErrHalt(TAG_ERROR + 'Raw line edits are disabled by [targets] allow_gline=false; pass --raw-line to override.');
+  end;
   if (EditGLineNum < 1) or (EditGLineNum > Length(GFile)) then
   begin
-    WriteLn(ErrOutput, 'Global line number out of range: ', EditGLineNum);
-    Halt(1);
+    ErrHalt('Global line number out of range: ' + IntToStr(EditGLineNum));
   end;
   if EditGLineMode and (Trim(BlockEditReplacement) = '') then
-  begin
-    WriteLn(ErrOutput, 'Global line edit requires --with <replacement>');
-    Halt(1);
-  end;
+  ErrHalt('Global line edit requires --with <replacement>');
   F := GFile[EditGLineNum - 1];
   L := GLine[EditGLineNum - 1];
   EditFileIdx := F;
@@ -10294,7 +12010,7 @@ begin
   end
   else
   begin
-    ReplaceText := StringReplace(BlockEditReplacement, '\n', LineEnding, [rfReplaceAll]);
+  ReplaceText := ApplyReplacementEscapes(BlockEditReplacement);
     DoReplace := True;
     DoDelete := False;
   end;
@@ -10319,10 +12035,9 @@ begin
      EditGLineMode or DeleteGLineMode then Exit;
 
   BM := FindScopedBlockMatch(Options.SearchInTarget);
-  if not BM.Found then
+  if (not BM.Found) or (BM.BlockIdx < 0) or (BM.BlockIdx >= Length(State.LogicBlocks)) then
   begin
-    WriteLn(ErrOutput, 'Edit scope target not found: ', Options.SearchInTarget);
-    Halt(1);
+    ErrHalt('Edit scope target not found: ' + Options.SearchInTarget);
   end;
   B := State.LogicBlocks[BM.BlockIdx];
 
@@ -10337,13 +12052,11 @@ begin
   begin
     if not ResolveTargetToLines(Target, False, StartLn, EndLn) then
     begin
-      WriteLn(ErrOutput, 'Edit target not found: ', Target);
-      Halt(1);
+      ErrHalt('Edit target not found: ' + Target);
     end;
     if (StartLn < B.StartLine) or (EndLn > B.EndLine) then
     begin
-      WriteLn(ErrOutput, 'Edit target outside --in scope: ', Target);
-      Halt(1);
+      ErrHalt('Edit target outside --in scope: ' + Target);
     end;
     EditFileIdx := B.FileIdx;
     Exit;
@@ -10363,8 +12076,7 @@ begin
     end;
   if N = 0 then
   begin
-    WriteLn(ErrOutput, 'No match for "', Target, '" in --in scope ', Options.SearchInTarget);
-    Halt(1);
+    ErrHalt('No match for "' + Target + '" in --in scope ' + Options.SearchInTarget);
   end;
   if N > 1 then
   begin
@@ -10377,34 +12089,950 @@ begin
   DeleteTarget := ReplaceTarget;
 end;
 
+function JournalPath: string;
+var J: string;
+begin
+  J := Trim(CfgJournalFile);
+  if J = '' then J := '.fpaudit.journal';
+  if (Length(J) >= 2) and ((J[2] = ':') or ((J[1] = '\') and (J[2] = '\')) or (J[1] = '/')) then
+    Result := NormalizePath(J)
+  else
+    Result := ExtractFilePath(NormalizePath(Options.TargetFile)) + J;
+end;
+
+function LinesDigest(const L: TStringArray): string;
+var
+  I, J: Integer;
+  H: QWord;
+begin
+  { FNV-1a over the concatenated lines: content-sensitive, so journal
+    restore/rewind detect edits made outside fpctools. }
+  H := QWord($CBF29CE484222325);
+  for I := 0 to High(L) do
+  begin
+    for J := 1 to Length(L[I]) do
+    begin
+      H := H xor Ord(L[I][J]);
+      H := H * QWord($100000001B3);
+    end;
+    H := H xor 10;
+    H := H * QWord($100000001B3);
+  end;
+  Result := IntToStr(Length(L)) + ':' + IntToHex(H, 16);
+end;
+
+function CurrentCommandLine: string;
+var I: Integer;
+begin
+  Result := ExtractFileName(ParamStr(0));
+  for I := 1 to ParamCount do Result := Result + ' ' + ParamStr(I);
+end;
+
+function SameLineArrays(const A, B: TStringArray): Boolean; forward;
+function JournalAfterRefIndex(const E: TJournalEntry; J: Integer): Integer; forward;
+procedure SerializeJournalToStream(FS: TFileStream);
+var I, J, Cnt, Cnt2, Flag, Tag: Integer;
+begin
+  WriteStr(FS, 'FPAUDIT_JOURNAL_V3');
+  Cnt := Length(Journal);
+  FS.WriteBuffer(Cnt, SizeOf(Cnt));
+  for I := 0 to Cnt - 1 do
+  begin
+    FS.WriteBuffer(Journal[I].Seq, SizeOf(Integer));
+    WriteStr(FS, Journal[I].TimeStr);
+    WriteStr(FS, Journal[I].Session);
+    WriteStr(FS, Journal[I].Command);
+    WriteStr(FS, Journal[I].Note);
+    WriteStr(FS, Journal[I].Path);
+    WriteStr(FS, Journal[I].BeforeHash);
+    WriteStr(FS, Journal[I].AfterHash);
+    Flag := 2; { after-lines always use reference encoding }
+    if (I > 0) and SameLineArrays(Journal[I].BeforeLines, Journal[I - 1].AfterLines) then
+      Flag := Flag or 1;
+    FS.WriteBuffer(Flag, SizeOf(Flag));
+    if (Flag and 1) = 0 then
+    begin
+      Cnt2 := Length(Journal[I].BeforeLines);
+      FS.WriteBuffer(Cnt2, SizeOf(Cnt2));
+      for J := 0 to Cnt2 - 1 do WriteStr(FS, Journal[I].BeforeLines[J]);
+    end;
+    Cnt2 := Length(Journal[I].AfterLines);
+    FS.WriteBuffer(Cnt2, SizeOf(Cnt2));
+    for J := 0 to Cnt2 - 1 do
+    begin
+      Tag := JournalAfterRefIndex(Journal[I], J);
+      if Tag >= 0 then
+        FS.WriteBuffer(Tag, SizeOf(Tag))
+      else
+      begin
+        Tag := -1;
+        FS.WriteBuffer(Tag, SizeOf(Tag));
+        WriteStr(FS, Journal[I].AfterLines[J]);
+      end;
+    end;
+    FS.WriteBuffer(Journal[I].BeforeStart, SizeOf(Integer));
+    FS.WriteBuffer(Journal[I].BeforeEnd, SizeOf(Integer));
+    FS.WriteBuffer(Journal[I].AfterStart, SizeOf(Integer));
+    FS.WriteBuffer(Journal[I].AfterEnd, SizeOf(Integer));
+    WriteStr(FS, Journal[I].TargetLabel);
+  end;
+end;
+
+procedure SaveJournal;
+var FS: TFileStream; TmpPath, JPath: string; Ok: Boolean;
+begin
+  JPath := JournalPath;
+  TmpPath := JPath + '.tmp';
+  Ok := False;
+  try
+    FS := TFileStream.Create(TmpPath, fmCreate);
+    try
+      SerializeJournalToStream(FS);
+      Ok := True;
+    finally
+      FS.Free;
+    end;
+    if Ok then
+    begin
+      if FileExists(JPath) then SysUtils.DeleteFile(JPath);
+      if not SysUtils.RenameFile(TmpPath, JPath) then
+      begin
+        { Fallback: try direct overwrite. Keep the tmp copy until the
+          fallback write succeeds so the new content is not lost. }
+        FS := TFileStream.Create(JPath, fmCreate);
+        try
+          SerializeJournalToStream(FS);
+        finally
+          FS.Free;
+        end;
+        SysUtils.DeleteFile(TmpPath);
+      end;
+    end
+    else
+      SysUtils.DeleteFile(TmpPath);
+  except
+    WriteLn(ErrOutput, TAG_WARNING + 'Cannot save journal: ' + JPath);
+  end;
+end;
+procedure LoadJournal;
+var FS: TFileStream; Magic: string; I, J, Cnt, Cnt2, Flag, Tag: Integer;
+  IsV2, IsV3: Boolean;
+begin
+  SetLength(Journal, 0);
+  if not FileExists(JournalPath) then Exit;
+  try
+    FS := TFileStream.Create(JournalPath, fmOpenRead or fmShareDenyNone);
+    try
+      Magic := ReadStr(FS);
+      IsV3 := Magic = 'FPAUDIT_JOURNAL_V3';
+      IsV2 := Magic = 'FPAUDIT_JOURNAL_V2';
+      if (not IsV3) and (not IsV2) and (Magic <> 'FPAUDIT_JOURNAL_V1') then Exit;
+      FS.ReadBuffer(Cnt, SizeOf(Cnt));
+      SetLength(Journal, Cnt);
+      for I := 0 to Cnt - 1 do
+      begin
+        FS.ReadBuffer(Journal[I].Seq, SizeOf(Integer));
+        Journal[I].TimeStr := ReadStr(FS);
+        Journal[I].Session := ReadStr(FS);
+        Journal[I].Command := ReadStr(FS);
+        Journal[I].Note := ReadStr(FS);
+        Journal[I].Path := ReadStr(FS);
+        Journal[I].BeforeHash := ReadStr(FS);
+        Journal[I].AfterHash := ReadStr(FS);
+        if IsV3 then
+        begin
+          Flag := 0;
+          FS.ReadBuffer(Flag, SizeOf(Flag));
+          if ((Flag and 1) <> 0) and (I > 0) then
+            Journal[I].BeforeLines := Copy(Journal[I - 1].AfterLines, 0, MaxInt)
+          else
+          begin
+            FS.ReadBuffer(Cnt2, SizeOf(Cnt2));
+            SetLength(Journal[I].BeforeLines, Cnt2);
+            for J := 0 to Cnt2 - 1 do Journal[I].BeforeLines[J] := ReadStr(FS);
+          end;
+          FS.ReadBuffer(Cnt2, SizeOf(Cnt2));
+          SetLength(Journal[I].AfterLines, Cnt2);
+          for J := 0 to Cnt2 - 1 do
+          begin
+            FS.ReadBuffer(Tag, SizeOf(Tag));
+            if (Tag >= 0) and (Tag < Length(Journal[I].BeforeLines)) then
+              Journal[I].AfterLines[J] := Journal[I].BeforeLines[Tag]
+            else
+              Journal[I].AfterLines[J] := ReadStr(FS);
+          end;
+        end
+        else
+        begin
+          FS.ReadBuffer(Cnt2, SizeOf(Cnt2));
+          SetLength(Journal[I].BeforeLines, Cnt2);
+          for J := 0 to Cnt2 - 1 do Journal[I].BeforeLines[J] := ReadStr(FS);
+          FS.ReadBuffer(Cnt2, SizeOf(Cnt2));
+          SetLength(Journal[I].AfterLines, Cnt2);
+          for J := 0 to Cnt2 - 1 do Journal[I].AfterLines[J] := ReadStr(FS);
+        end;
+        if IsV2 or IsV3 then
+        begin
+          FS.ReadBuffer(Journal[I].BeforeStart, SizeOf(Integer));
+          FS.ReadBuffer(Journal[I].BeforeEnd, SizeOf(Integer));
+          FS.ReadBuffer(Journal[I].AfterStart, SizeOf(Integer));
+          FS.ReadBuffer(Journal[I].AfterEnd, SizeOf(Integer));
+          Journal[I].TargetLabel := ReadStr(FS);
+        end
+        else
+        begin
+          Journal[I].BeforeStart := 0;
+          Journal[I].BeforeEnd := 0;
+          Journal[I].AfterStart := 0;
+          Journal[I].AfterEnd := 0;
+          Journal[I].TargetLabel := '';
+        end;
+      end;
+    finally
+      FS.Free;
+    end;
+  except
+    WriteLn(ErrOutput, TAG_WARNING + 'Cannot load journal: ' + JournalPath);
+    SetLength(Journal, 0);
+  end;
+end;
+
+procedure ComputeJournalHunk(const Before, After: TStringArray;
+  out BStart, BEnd, AStart, AEnd: Integer);
+var
+  Pfx, Sfx, MaxSfx, BI, AI: Integer;
+begin
+  BStart := 0; BEnd := 0; AStart := 0; AEnd := 0;
+  Pfx := 0;
+  while (Pfx < Length(Before)) and (Pfx < Length(After)) and
+        (Before[Pfx] = After[Pfx]) do Inc(Pfx);
+  MaxSfx := Length(Before) - Pfx;
+  if Length(After) - Pfx < MaxSfx then MaxSfx := Length(After) - Pfx;
+  Sfx := 0;
+  while (Sfx < MaxSfx) and
+        (Before[Length(Before) - 1 - Sfx] = After[Length(After) - 1 - Sfx]) do Inc(Sfx);
+  BI := Length(Before) - Sfx - 1;
+  AI := Length(After) - Sfx - 1;
+  if (Pfx <= BI) or (Pfx <= AI) then
+  begin
+    BStart := Pfx + 1;
+    AStart := Pfx + 1;
+    if Pfx <= BI then BEnd := BI + 1 else BEnd := Pfx; { empty before hunk: insert point }
+    if Pfx <= AI then AEnd := AI + 1 else AEnd := Pfx; { empty after hunk: delete point }
+  end;
+end;
+
+type
+  TInt64Array = array of Int64;
+
+function SameLineArrays(const A, B: TStringArray): Boolean;
+var I: Integer;
+begin
+  if Length(A) <> Length(B) then begin Result := False; Exit; end;
+  for I := 0 to High(A) do
+    if A[I] <> B[I] then begin Result := False; Exit; end;
+  Result := True;
+end;
+
+{ --- Journal V3 encoding ------------------------------------------------
+  Entries keep the V2 field order but drop redundant line content:
+  flag bit0: BeforeLines equal the previous entry's AfterLines (not written;
+  the loader copies them back). bit1: AfterLines are stored per line as an
+  Int32 reference into BeforeLines (tag >= 0), or tag -1 followed by the
+  literal line. Reconstruction is exact by construction. }
+
+function JournalEntryBaseSize(const E: TJournalEntry): Int64;
+begin
+  Result := SizeOf(Integer); { Seq }
+  Inc(Result, 4 + Length(E.TimeStr));
+  Inc(Result, 4 + Length(E.Session));
+  Inc(Result, 4 + Length(E.Command));
+  Inc(Result, 4 + Length(E.Note));
+  Inc(Result, 4 + Length(E.Path));
+  Inc(Result, 4 + Length(E.BeforeHash));
+  Inc(Result, 4 + Length(E.AfterHash));
+  Inc(Result, SizeOf(Integer)); { flag }
+  Inc(Result, 4 * SizeOf(Integer)); { hunk coordinates }
+  Inc(Result, 4 + Length(E.TargetLabel));
+end;
+
+function JournalLinesLiteralSize(const L: TStringArray): Int64;
+var I: Integer;
+begin
+  Result := SizeOf(Int32);
+  for I := 0 to High(L) do Inc(Result, 4 + Length(L[I]));
+end;
+
+
+function JournalAfterRefIndex(const E: TJournalEntry; J: Integer): Integer;
+{ Best BeforeLines index for AfterLines[J], or -1 for a literal line.
+  Uses the entry hunk geometry: lines before the hunk map 1:1, lines after
+  it shift by the line-count delta, hunk lines are literal. The mapped line
+  is verified equal, so reconstruction is exact by construction. }
+var ALine, Delta, R: Integer;
+begin
+  Result := -1;
+  if (J < 0) or (J >= Length(E.AfterLines)) then Exit;
+  if (E.AfterStart > 0) and (E.BeforeStart > 0) then
+  begin
+    ALine := J + 1;
+    Delta := Length(E.AfterLines) - Length(E.BeforeLines);
+    if ALine < E.AfterStart then
+      R := J
+    else if ALine > E.AfterEnd then
+      R := J - Delta
+    else
+      Exit;
+  end
+  else
+    R := J;
+  if (R < 0) or (R >= Length(E.BeforeLines)) then Exit;
+  if E.BeforeLines[R] <> E.AfterLines[J] then Exit;
+  Result := R;
+end;
+
+function JournalAfterEncodedSize(const E: TJournalEntry): Int64;
+var I: Integer; Sz: Int64;
+begin
+  Sz := SizeOf(Int32); { after line count }
+  for I := 0 to High(E.AfterLines) do
+    if JournalAfterRefIndex(E, I) >= 0 then
+      Inc(Sz, SizeOf(Int32)) { reference tag }
+    else
+      Inc(Sz, SizeOf(Int32) + 4 + Length(E.AfterLines[I])); { -1 tag + literal }
+  Result := Sz;
+end;
+function ComputeJournalEncoding(out Enc, EncLit: TInt64Array): Int64;
+{ Enc[I]: encoded size of entry I with its current before-chain state;
+  EncLit[I]: encoded size if entry I stored its before-lines literally.
+  Returns the exact file size of the V3 serialization. }
+var I: Integer; Base, BeforeLit, AfterSz: Int64;
+begin
+  Result := 4 + Length('FPAUDIT_JOURNAL_V3') + SizeOf(Int32);
+  SetLength(Enc, Length(Journal));
+  SetLength(EncLit, Length(Journal));
+  for I := 0 to High(Journal) do
+  begin
+    Base := JournalEntryBaseSize(Journal[I]);
+    BeforeLit := JournalLinesLiteralSize(Journal[I].BeforeLines);
+    AfterSz := JournalAfterEncodedSize(Journal[I]);
+    EncLit[I] := Base + BeforeLit + AfterSz;
+    if (I > 0) and SameLineArrays(Journal[I].BeforeLines, Journal[I - 1].AfterLines) then
+      Enc[I] := Base + AfterSz
+    else
+      Enc[I] := EncLit[I];
+    Inc(Result, Enc[I]);
+  end;
+end;
+
+function EstimatedJournalBytes: Int64;
+var Enc, EncLit: TInt64Array;
+begin
+  Result := ComputeJournalEncoding(Enc, EncLit);
+end;
+
+procedure AddJournalEntry(const APath: string; const Before, After: TStringArray;
+  const ACommand, ANote: string);
+var
+  I, N, NextSeq, BS, BE, AS_, AE: Integer;
+  Tot, SzNow, MtNow: Int64;
+  Enc, EncLit: TInt64Array;
+  E: TJournalEntry;
+begin
+  LoadJournal;
+  NextSeq := 1;
+  if Length(Journal) > 0 then NextSeq := Journal[High(Journal)].Seq + 1;
+  ComputeJournalHunk(Before, After, BS, BE, AS_, AE);
+  E.Seq := NextSeq;
+  E.TimeStr := FormatDateTime('yyyy-mm-dd hh:nn:ss', Now);
+  E.Session := GetEnvironmentVariable('OPENCODE_SESSION_ID');
+  E.Command := ACommand;
+  E.Note := ANote;
+  E.Path := APath;
+  E.BeforeLines := Copy(Before, 0, MaxInt);
+  E.AfterLines := Copy(After, 0, MaxInt);
+  E.BeforeHash := LinesDigest(Before);
+  E.AfterHash := LinesDigest(After);
+  E.BeforeStart := BS;
+  E.BeforeEnd := BE;
+  E.AfterStart := AS_;
+  E.AfterEnd := AE;
+  E.TargetLabel := LastEditTarget;
+  if (CfgJournalMaxEntries > 0) and (Length(Journal) >= CfgJournalMaxEntries) then
+  begin
+    { FIFO cap: keep the newest CfgJournalMaxEntries - 1 entries so the
+      new entry fits, no matter how oversized the journal is. }
+    N := CfgJournalMaxEntries - 1;
+    if Length(Journal) > N then
+    begin
+      for I := 0 to N - 1 do
+        Journal[I] := Journal[Length(Journal) - N + I];
+      SetLength(Journal, N);
+    end;
+  end;
+  N := Length(Journal);
+  SetLength(Journal, N + 1);
+  Journal[N] := E;
+  LastJournalSeq := E.Seq;
+  { Size cap (max_size_mb): evict oldest entries until the journal fits.
+    The newest entry always stays so the last edit remains undoable.
+    Enc sizes are tracked incrementally: evicting the oldest entry only
+    changes the encoded size of the next one (its before-chain reference
+    breaks and its before-lines become literal again). }
+  if CfgJournalMaxSizeBytes > 0 then
+  begin
+    Tot := ComputeJournalEncoding(Enc, EncLit);
+    while (Length(Journal) > 1) and (Tot > CfgJournalMaxSizeBytes) do
+    begin
+      Tot := Tot - Enc[0] + (EncLit[1] - Enc[1]);
+      for I := 0 to High(Journal) - 1 do
+        Journal[I] := Journal[I + 1];
+      SetLength(Journal, Length(Journal) - 1);
+      for I := 0 to High(Enc) - 1 do
+        Enc[I] := Enc[I + 1];
+      for I := 0 to High(EncLit) - 1 do
+        EncLit[I] := EncLit[I + 1];
+      SetLength(Enc, Length(Enc) - 1);
+      SetLength(EncLit, Length(EncLit) - 1);
+      if Length(Enc) > 0 then Enc[0] := EncLit[0];
+    end;
+  end;
+  SaveJournal;
+  { Hard guarantee: the estimate matches the serialized format, but if the
+    real file still exceeds the cap, drop one more oldest entry at a time. }
+  if CfgJournalMaxSizeBytes > 0 then
+    while (Length(Journal) > 1) do
+    begin
+      SzNow := 0;
+      MtNow := 0;
+      if (not GetFileStamp(JournalPath, SzNow, MtNow)) or (SzNow <= CfgJournalMaxSizeBytes) then
+        Break;
+      for I := 0 to High(Journal) - 1 do
+        Journal[I] := Journal[I + 1];
+      SetLength(Journal, Length(Journal) - 1);
+      SaveJournal;
+    end;
+end;
+
+function ReadJournalFileLines(const P: string; out L: TStringArray): Boolean;
+var S: string;
+begin
+  Result := ReadEntireFile(P, S);
+  if Result then SplitSourceLines(S, L);
+end;
+procedure EmitVerifyScope;
+var
+  BIdx, FIdx, S, E, I, N: Integer;
+  Lines, Sub, CheckLines: TStringArray;
+  Text, Msg: string;
+begin
+  if Length(GStmts) = 0 then BuildGlobalStmtMap;
+  N := FindGSSemanticPathIndex(VerifyScopeTarget);
+  if N > 0 then
+    BIdx := GStmts[N - 1].BlockIdx
+  else
+  begin
+    BIdx := -1;
+    for I := 0 to High(GStmts) do
+      if Pos(Trim(VerifyScopeTarget) + '.', GStmts[I].SemanticPath) = 1 then
+      begin BIdx := GStmts[I].BlockIdx; Break; end;
+    if BIdx < 0 then BIdx := ResolveBlockTargetIndex(VerifyScopeTarget);
+  end;
+  if (BIdx < 0) or (BIdx >= Length(State.LogicBlocks)) then
+  begin
+    ErrHalt('Verify-scope target not found: ' + VerifyScopeTarget);
+  end;
+  FIdx := State.LogicBlocks[BIdx].FileIdx;
+  if (FIdx < 0) or (FIdx >= Length(State.Files)) then
+  ErrHalt('Verify-scope file not available');
+  S := State.LogicBlocks[BIdx].StartLine;
+  E := State.LogicBlocks[BIdx].EndLine;
+  Lines := State.Files[FIdx].Lines;
+  SetLength(Sub, 0);
+  if VerifyScopeFile <> '' then
+  begin
+    if not ReadEntireFile(VerifyScopeFile, Msg) then
+    begin
+      ErrHalt('Verify-scope file not found: ' + VerifyScopeFile);
+    end;
+    SplitSourceLines(Msg, Sub);
+  end
+  else if BlockEditReplacement <> '' then
+    SplitSourceLines(BlockEditReplacement, Sub);
+  CheckLines := Copy(Lines, 0, MaxInt);
+  if Length(Sub) > 0 then
+  begin
+    SetLength(CheckLines, 0);
+    for I := 0 to S - 2 do
+    begin
+      N := Length(CheckLines); SetLength(CheckLines, N + 1); CheckLines[N] := Lines[I];
+    end;
+    for I := 0 to High(Sub) do
+    begin
+      N := Length(CheckLines); SetLength(CheckLines, N + 1); CheckLines[N] := Sub[I];
+    end;
+    for I := E to High(Lines) do
+    begin
+      N := Length(CheckLines); SetLength(CheckLines, N + 1); CheckLines[N] := Lines[I];
+    end;
+  end;
+  Text := '';
+  for I := 0 to High(CheckLines) do
+  begin
+    if I > 0 then Text := Text + LineEnding;
+    Text := Text + CheckLines[I];
+  end;
+  if QuickStatementCheck(Text, Msg) then
+  begin
+    WriteLn(Output, 'Verify-scope OK: ', VerifyScopeTarget, ' (block #',
+      State.LogicBlocks[BIdx].Id, ', lines ', S, '..', E, ')');
+    Halt(0);
+  end;
+  WriteLn(ErrOutput, 'Verify-scope FAILED: ', Msg, ' in ', VerifyScopeTarget);
+  Halt(2);
+end;
+
+
+function ResolveJournalIndex(Arg: Integer): Integer;
+var I: Integer;
+begin
+  Result := -1;
+  if Arg < 1 then Exit;
+  for I := 0 to High(Journal) do
+    if Journal[I].Seq = Arg then begin Result := I; Exit; end;
+end;
+
+function SameJournalPath(const A, B: string): Boolean;
+begin
+  Result := SameText(ExpandFileName(A), ExpandFileName(B));
+end;
+
+function JournalRangeOverlaps(AS1, AE1, AS2, AE2: Integer): Boolean;
+var L1, R1, L2, R2: Integer;
+begin
+  { Treat empty ranges (start > end) as an insertion/deletion point. }
+  L1 := AS1; R1 := AE1; if R1 < L1 then R1 := L1;
+  L2 := AS2; R2 := AE2; if R2 < L2 then R2 := L2;
+  if (L1 = 0) or (L2 = 0) then begin Result := True; Exit; end; { unknown = conservative }
+  Result := not ((R1 < L2) or (R2 < L1));
+end;
+
+
+
+function MapRangeThroughEntry(const RStart, REnd: Integer; const E: TJournalEntry;
+  Forward: Boolean; out MStart, MEnd: Integer): Boolean;
+{ Map a range in pre-entry coordinates to post-entry coordinates (Forward=True)
+  or the reverse. Returns False if the range overlaps the entry hunk. }
+var D: Integer;
+begin
+  MStart := RStart; MEnd := REnd; Result := True;
+  if (E.BeforeStart = 0) or (E.AfterStart = 0) then Exit;
+  D := (E.AfterEnd - E.AfterStart) - (E.BeforeEnd - E.BeforeStart);
+  if Forward then
+  begin
+    if JournalRangeOverlaps(RStart, REnd, E.BeforeStart, E.BeforeEnd) then
+    begin Result := False; Exit; end;
+    if RStart > E.BeforeEnd then begin MStart := RStart + D; MEnd := REnd + D; end;
+  end
+  else
+  begin
+    if JournalRangeOverlaps(RStart, REnd, E.AfterStart, E.AfterEnd) then
+    begin Result := False; Exit; end;
+    if RStart > E.AfterEnd then begin MStart := RStart - D; MEnd := REnd - D; end;
+  end;
+end;
+
+procedure EmitJournal;
+var
+  I, J, N: Integer;
+  Ov: string;
+  Q: string;
+  Hits: Integer;
+  MS, ME, CS, CE: Integer;
+begin
+  if JournalCmd = 'list' then
+  begin
+    WriteLn(Output, 'Seq  Time                 Session        Command                                    File');
+    for I := 0 to High(Journal) do
+      WriteLn(Output, Format('%-4d %-20s %-14s %-42s %s',
+        [Journal[I].Seq, Journal[I].TimeStr, Copy(Journal[I].Session, 1, 8),
+         Copy(Journal[I].Command, 1, 42), Journal[I].Path]));
+    Exit;
+  end;
+  if JournalCmd = 'clear' then
+  begin
+    SetLength(Journal, 0);
+    if FileExists(JournalPath) then
+      if not DeleteFile(JournalPath) then
+        ErrHalt(TAG_ERROR + 'Cannot clear journal: ' + JournalPath);
+    WriteLn(Output, 'Journal cleared: ', JournalPath);
+    Exit;
+  end;
+  if JournalCmd = 'trim' then
+  begin
+    N := JournalArg;
+    if N < 1 then begin ErrHalt(TAG_ERROR + 'trim needs N >= 1'); end;
+    if N >= Length(Journal) then
+    begin
+      WriteLn(Output, 'Nothing to trim (', Length(Journal), ' entries).');
+      Exit;
+    end;
+    for I := 0 to N - 1 do
+      Journal[I] := Journal[Length(Journal) - N + I];
+    SetLength(Journal, N);
+    SaveJournal;
+    WriteLn(Output, 'Journal trimmed to ', N, ' entries: ', JournalPath);
+    Exit;
+  end;
+  if (JournalCmd = 'show') or (JournalCmd = 'export') then
+  begin
+    N := ResolveJournalIndex(JournalArg);
+    if N < 0 then
+    begin
+      ErrHalt(TAG_ERROR + 'Journal entry not found: ' + IntToStr(JournalArg));
+    end;
+    WriteLn(Output, '=== Entry ', Journal[N].Seq, ' | ', Journal[N].TimeStr,
+      ' | ', Journal[N].Session, ' ===');
+    if Journal[N].TargetLabel <> '' then WriteLn(Output, '# target: ', Journal[N].TargetLabel);
+    WriteLn(Output, '# ', Journal[N].Command);
+    if Journal[N].Note <> '' then WriteLn(Output, '# ', Journal[N].Note);
+    if (Journal[N].BeforeStart > 0) or (Journal[N].AfterStart > 0) then
+      WriteLn(Output, '# hunk before:', Journal[N].BeforeStart, '-', Journal[N].BeforeEnd,
+        ' after:', Journal[N].AfterStart, '-', Journal[N].AfterEnd);
+    EmitUnifiedDiff(Journal[N].BeforeLines, Journal[N].AfterLines,
+      Journal[N].Path);
+    Exit;
+  end;
+  if JournalCmd = 'block' then
+  begin
+    if Trim(JournalBlockQuery) = '' then
+    begin
+      ErrHalt(TAG_ERROR + 'journal block needs a target: -journal block <#id|label|GS path>');
+    end;
+    Q := LowerCase(Trim(JournalBlockQuery));
+    WriteLn(Output, '=== Block history: ', JournalBlockQuery, ' ===');
+    Hits := 0;
+    for I := 0 to High(Journal) do
+      if (Journal[I].TargetLabel <> '') and (Pos(Q, LowerCase(Journal[I].TargetLabel)) > 0) then
+      begin
+        Inc(Hits);
+        WriteLn(Output, '--- Seq ', Journal[I].Seq, ' | ', Journal[I].TimeStr, ' ---');
+        WriteLn(Output, '# ', Journal[I].Command);
+        if Journal[I].Note <> '' then WriteLn(Output, '# ', Journal[I].Note);
+        WriteLn(Output, '# target: ', Journal[I].TargetLabel);
+        { Exact changed lines from the stored before/after arrays; hunks are
+          1-based inclusive and empty when the edit is a pure insert/delete. }
+        if (Journal[I].BeforeStart > 0) and (Journal[I].BeforeEnd >= Journal[I].BeforeStart) then
+          for J := Journal[I].BeforeStart to Journal[I].BeforeEnd do
+            if (J >= 1) and (J <= Length(Journal[I].BeforeLines)) then
+              WriteLn(Output, '- ', Journal[I].BeforeLines[J - 1]);
+        if (Journal[I].AfterStart > 0) and (Journal[I].AfterEnd >= Journal[I].AfterStart) then
+          for J := Journal[I].AfterStart to Journal[I].AfterEnd do
+            if (J >= 1) and (J <= Length(Journal[I].AfterLines)) then
+              WriteLn(Output, '+ ', Journal[I].AfterLines[J - 1]);
+      end;
+    if Hits = 0 then
+      WriteLn(Output, TAG_ADVICE + 'No journal entries match the target (targets are recorded by edits made with this or a newer fpctools).')
+    else if Hits = 1 then
+      WriteLn(Output, '1 matching journal entry.')
+    else
+      WriteLn(Output, Hits, ' matching journal entries.');
+    Exit;
+  end;
+  if JournalCmd = 'tree' then
+  begin
+    WriteLn(Output, 'Seq  Before     After      Overlaps(later)   File');
+    for I := 0 to High(Journal) do
+    begin
+      Ov := '';
+      MS := Journal[I].AfterStart; ME := Journal[I].AfterEnd;
+      if MS > 0 then
+        for J := I + 1 to High(Journal) do
+          if SameJournalPath(Journal[I].Path, Journal[J].Path) then
+          begin
+            if not MapRangeThroughEntry(MS, ME, Journal[J], True, CS, CE) then
+            begin
+              if Ov <> '' then Ov := Ov + ',';
+              Ov := Ov + IntToStr(Journal[J].Seq);
+              Break;
+            end
+            else begin MS := CS; ME := CE; end;
+          end;
+      if Ov = '' then Ov := '-';
+      WriteLn(Output, Format('%-4d %-10s %-10s %-17s %s',
+        [Journal[I].Seq,
+         IntToStr(Journal[I].BeforeStart) + '-' + IntToStr(Journal[I].BeforeEnd),
+         IntToStr(Journal[I].AfterStart) + '-' + IntToStr(Journal[I].AfterEnd),
+         Ov, Journal[I].Path]));
+    end;
+    Exit;
+  end;
+end;
+
+procedure ApplyUndoEntry;
+var
+  J, K, N: Integer;
+  E: TJournalEntry;
+  CurLines, NewLines, BeforeHunk, AfterHunk: TStringArray;
+  MS, ME, CS, CE, InsPos: Integer;
+  Overlaps: string;
+  Match: Boolean;
+begin
+  N := ResolveJournalIndex(JournalArg);
+  if N < 0 then
+  begin ErrHalt(TAG_ERROR + 'Journal entry not found: ' + IntToStr(JournalArg)); end;
+  E := Journal[N];
+  if (E.BeforeStart = 0) or (E.AfterStart = 0) then
+  begin
+    ErrHalt('Journal entry ' + IntToStr(E.Seq) + ' has no hunk metadata; use -restore for whole-file undo');
+  end;
+  if not ReadJournalFileLines(E.Path, CurLines) then
+  begin ErrHalt('Cannot read journal file: ' + E.Path); end;
+
+  MS := E.AfterStart; ME := E.AfterEnd;
+  Overlaps := '';
+  for J := N + 1 to High(Journal) do
+    if SameJournalPath(E.Path, Journal[J].Path) then
+    begin
+      if not MapRangeThroughEntry(MS, ME, Journal[J], True, CS, CE) then
+      begin
+        if Overlaps <> '' then Overlaps := Overlaps + ', ';
+        Overlaps := Overlaps + IntToStr(Journal[J].Seq);
+      end
+      else begin MS := CS; ME := CE; end;
+    end;
+  if Overlaps <> '' then
+  begin
+    WriteLn(ErrOutput, 'Cannot selectively undo entry ', E.Seq,
+      ': overlapping later entries in same branch: ', Overlaps);
+    ErrHalt('Undo those entries first, or use -restore ' + IntToStr(E.Seq) + ' for whole-file restore.');
+  end;
+
+  { Build expected after hunk and replacement before hunk }
+  if E.AfterEnd >= E.AfterStart then
+    AfterHunk := Copy(E.AfterLines, E.AfterStart - 1, E.AfterEnd - E.AfterStart + 1)
+  else
+    SetLength(AfterHunk, 0);
+  if E.BeforeEnd >= E.BeforeStart then
+    BeforeHunk := Copy(E.BeforeLines, E.BeforeStart - 1, E.BeforeEnd - E.BeforeStart + 1)
+  else
+    SetLength(BeforeHunk, 0);
+
+  { Verify current hunk matches }
+  Match := True;
+  if E.AfterEnd >= E.AfterStart then
+  begin
+    if (MS < 1) or (ME > Length(CurLines)) then Match := False
+    else
+      for K := 0 to High(AfterHunk) do
+        if CurLines[MS - 1 + K] <> AfterHunk[K] then begin Match := False; Break; end;
+  end
+  else
+  begin
+    { deletion point: MS is insertion point in current coords; nothing to compare }
+    if (MS < 1) or (MS > Length(CurLines) + 1) then Match := False;
+  end;
+  if not Match then
+  begin
+    WriteLn(ErrOutput, 'Cannot selectively undo entry ', E.Seq, ': current file hunk does not match journal after-state');
+    ErrHalt('Use -journal show ' + IntToStr(E.Seq) + ' to inspect, or -restore with --force if appropriate.');
+  end;
+
+  { Apply inverse: replace AfterHunk at MS..ME with BeforeHunk }
+  NewLines := nil;
+  SetLength(NewLines, Length(CurLines) - Length(AfterHunk) + Length(BeforeHunk));
+  InsPos := 0;
+  for K := 0 to MS - 2 do begin NewLines[InsPos] := CurLines[K]; Inc(InsPos); end;
+  for K := 0 to High(BeforeHunk) do begin NewLines[InsPos] := BeforeHunk[K]; Inc(InsPos); end;
+  for K := ME to High(CurLines) do begin NewLines[InsPos] := CurLines[K]; Inc(InsPos); end;
+
+  { Record compensating journal entry and write }
+  LastEditTarget := E.TargetLabel;
+  WriteLinesToFile(E.Path, NewLines);
+  AddJournalEntry(E.Path, CurLines, NewLines,
+    'fpctools -undo-entry ' + IntToStr(E.Seq), 'selective undo of entry ' + IntToStr(E.Seq));
+  SysUtils.DeleteFile(GetCacheFilePath);
+  WriteLn(Output, 'Undid journal entry ', E.Seq, ' selectively: ', E.Path);
+  if LastJournalSeq > 0 then
+    WriteLn(Output, 'Compensating entry: ', LastJournalSeq);
+end;
+
+procedure ApplyJournalOp;
+var I, EndIdx: Integer; CurHash, Want: string; CurLines, TargetLines: TStringArray;
+begin
+  if Length(Journal) = 0 then
+  ErrHalt('Journal is empty');
+  if UndoEntryMode then
+  begin
+    ApplyUndoEntry;
+    Exit;
+  end;
+  if RestoreMode then
+  begin
+    I := ResolveJournalIndex(JournalArg);
+    if I < 0 then
+    begin ErrHalt(TAG_ERROR + 'Journal entry not found: ' + IntToStr(JournalArg)); end;
+  end
+  else if RewindMode then
+  begin
+    if JournalArg < 1 then JournalArg := 1;
+    I := ResolveJournalIndex(JournalArg);
+    if I < 0 then
+    begin ErrHalt(TAG_ERROR + 'Journal entry not found: ' + IntToStr(JournalArg)); end;
+    JournalArg := I + 1;
+    I := High(Journal);  { rewind undoes every entry after the target }
+  end
+  else
+  begin
+    if JournalArg < 1 then JournalArg := 1;
+    I := ResolveJournalIndex(JournalArg);
+    if I < 0 then
+    begin ErrHalt(TAG_ERROR + 'Journal entry not found: ' + IntToStr(JournalArg)); end;
+    JournalArg := I + 1;
+  end;
+
+  EndIdx := High(Journal);
+  while True do
+  begin
+    if not ReadJournalFileLines(Journal[I].Path, CurLines) then
+    begin
+      ErrHalt('Cannot read journal file: ' + Journal[I].Path);
+    end;
+    CurHash := LinesDigest(CurLines);
+    if RewindMode or RestoreMode then
+    begin
+      TargetLines := Copy(Journal[I].BeforeLines, 0, MaxInt);
+      Want := Journal[I].AfterHash;
+    end
+    else
+    begin
+      TargetLines := Copy(Journal[I].AfterLines, 0, MaxInt);
+      Want := Journal[I].BeforeHash;
+    end;
+    if (CurHash <> Want) and (not ForceJournal) then
+    begin
+      WriteLn(ErrOutput, 'Journal entry ', Journal[I].Seq, ' does not match current file (',
+        CurHash, ' != ', Want, '); use --force to override');
+      Halt(1);
+    end;
+    WriteLinesToFile(Journal[I].Path, TargetLines);
+  SysUtils.DeleteFile(GetCacheFilePath);
+
+    WriteLn(Output, 'Journal entry ', Journal[I].Seq, ': ', Journal[I].Path);
+    if RestoreMode then Break;
+    if RewindMode then
+    begin
+      if I = JournalArg - 1 then Break;
+      Dec(I);
+    end
+    else
+    begin
+      if I = EndIdx then Break;
+      Inc(I);
+    end;
+  end;
+end;
+
+function TokenListText(const Toks: TRawTokenArray): string;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 0 to High(Toks) do
+  begin
+    if Result <> '' then
+      Result := Result + ' ';
+    Result := Result + Toks[I].Text;
+  end;
+end;
+
+function LevenshteinDistance(const A, B: string): Integer;
+var
+  Prev, Cur: TIntArray;
+  I, J, Cost, Tmp: Integer;
+begin
+  SetLength(Prev, Length(B) + 1);
+  SetLength(Cur, Length(B) + 1);
+  for J := 0 to Length(B) do
+    Prev[J] := J;
+  for I := 1 to Length(A) do
+  begin
+    Cur[0] := I;
+    for J := 1 to Length(B) do
+    begin
+      if A[I] = B[J] then
+        Cost := 0
+      else
+        Cost := 1;
+      Tmp := Prev[J] + 1;
+      if Cur[J - 1] + 1 < Tmp then
+        Tmp := Cur[J - 1] + 1;
+      if Prev[J - 1] + Cost < Tmp then
+        Tmp := Prev[J - 1] + Cost;
+      Cur[J] := Tmp;
+    end;
+    Prev := Copy(Cur, 0, MaxInt);
+    SetLength(Cur, Length(B) + 1);
+  end;
+  Result := Prev[Length(B)];
+end;
+
+function NearestFragmentMatch(FIdx, BIdx: Integer; const Frag: string): string;
+var
+  Toks, PatToks: TRawTokenArray;
+  I, BestScore, Score, StartLine, EndLine: Integer;
+  FirstPat, BestText: string;
+begin
+  Result := '';
+  if (FIdx < 0) or (FIdx >= Length(State.Files)) then Exit;
+  if (BIdx < 0) or (BIdx >= Length(State.LogicBlocks)) then Exit;
+  PatToks := ExtractSearchableTokens(LexPascalSource(Frag));
+  if Length(PatToks) = 0 then Exit;
+  FirstPat := LowerCase(PatToks[0].Text);
+  Toks := State.Files[FIdx].Tokens;
+  StartLine := State.LogicBlocks[BIdx].StartLine;
+  EndLine := State.LogicBlocks[BIdx].EndLine;
+  BestScore := MaxInt;
+  BestText := '';
+  for I := 0 to High(Toks) do
+  begin
+    if Toks[I].Line < StartLine then Continue;
+    if Toks[I].Line > EndLine then Break;
+    if not (Toks[I].Kind in [tkIdent, tkSymbol, tkString, tkNumber]) then Continue;
+    Score := LevenshteinDistance(LowerCase(Toks[I].Text), FirstPat);
+    if Score < BestScore then
+    begin
+      BestScore := Score;
+      BestText := Toks[I].Text + ' at line ' + IntToStr(Toks[I].Line) + ' col ' + IntToStr(Toks[I].Col);
+    end;
+  end;
+  Result := BestText;
+end;
+
 procedure ApplyFragmentEdit;
 { Replace only the matched token span on a line, preserving the rest of the
   line. Origin-aware: writes to the file that actually contains the target. }
 
 var
-  BIdx, FIdx, L, I, N, Col, EndCol: Integer;
+  BIdx, FIdx, L, I, N, Col, EndCol, StartTok, LastTok, TI, K: Integer;
   Hits: TSearchHitArray;
-  Toks: TRawTokenArray;
+  Toks, PatToks: TRawTokenArray;
   Lines, NewLines: TStringArray;
-  LineText, Before, After, OutPath, S, TmpPath, TmpNorm: string;
-  FS: TFileStream;
-  TmpIdx, VCode: Integer;
-  TmpCtx: TParseContext;
+  LineText, Before, After, OutPath: string;
+  SrcLine, TW, CheckMsg: string;
+  FragEndSemi: Boolean;
+
 begin
   if Length(GStmts) = 0 then BuildGlobalStmtMap;
   N := FindGSSemanticPathIndex(FragTarget);
   if N > 0 then BIdx := GStmts[N - 1].BlockIdx else BIdx := ResolveBlockTargetIndex(FragTarget);
   if BIdx < 0 then
   begin
-    WriteLn(ErrOutput, 'Fragment edit target not found: ', FragTarget);
-    Halt(1);
+    ErrHalt('Fragment edit target not found: ' + FragTarget);
   end;
   FIdx := State.LogicBlocks[BIdx].FileIdx;
   if (FIdx < 0) or (FIdx >= Length(State.Files)) then
-  begin
-    WriteLn(ErrOutput, 'Fragment edit file not available');
-    Halt(1);
-  end;
+  ErrHalt('Fragment edit file not available');
   Hits := RunPascalTokenSearch(FragMatch);
   N := 0;
   L := 0; Col := 0;
@@ -10421,87 +13049,429 @@ begin
   begin
     WriteLn(ErrOutput, 'Fragment edit match must be unique in target (', N,
       ' matches): ', FragMatch);
-    Halt(1);
+    ErrHalt('  Hint: fragments are token-based; match a whole token (e.g. a quoted string literal), or use -replace-fragment with a GS path; match count=' + IntToStr(N) + '; 0 matches=not found, >1=ambiguous; pattern tokens=[' + TokenListText(ExtractSearchableTokens(LexPascalSource(FragMatch))) + ']; nearest=' + NearestFragmentMatch(FIdx, BIdx, FragMatch));
   end;
   Toks := State.Files[FIdx].Tokens;
-  EndCol := 0;
+  PatToks := ExtractSearchableTokens(LexPascalSource(FragMatch));
+  StartTok := -1;
   for I := 0 to High(Toks) do
     if (Toks[I].Line = L) and (Toks[I].Col = Col) then
-    begin EndCol := Col + Length(Toks[I].Text); Break; end;
-  if EndCol <= Col then
+    begin StartTok := I; Break; end;
+  if StartTok < 0 then
   begin
-    WriteLn(ErrOutput, 'Fragment token not found at line ', L, ' col ', Col);
-    Halt(1);
+    ErrHalt('Fragment token not found at line ' + IntToStr(L) + ' col ' + IntToStr(Col));
   end;
+  { Cover the whole matched token sequence, not just its first token. }
+  K := 0;
+  LastTok := -1;
+  TI := StartTok;
+  while (TI <= High(Toks)) and (K < Length(PatToks)) do
+  begin
+    if not (Toks[TI].Kind in [tkIdent, tkSymbol, tkString, tkNumber]) then
+    begin Inc(TI); Continue; end;
+    if not TokenMatchesPattern(Toks[TI], PatToks[K]) then Break;
+    LastTok := TI;
+    Inc(K);
+    Inc(TI);
+  end;
+  if (K < Length(PatToks)) or (LastTok < 0) then
+  begin
+    WriteLn(ErrOutput, 'Fragment token sequence not found: ', FragMatch);
+    ErrHalt('  Hint: fragments are token-based; match a whole token (e.g. a quoted string literal), or use -replace-fragment with a GS path; partial token match; pattern tokens=[' + TokenListText(PatToks) + ']; nearest=' + NearestFragmentMatch(FIdx, BIdx, FragMatch));
+  end;
+  if Toks[LastTok].Line <> L then
+  ErrHalt('Fragment spans multiple lines; use a single-line fragment or -stmt-replace');
+  EndCol := Toks[LastTok].Col + Length(Toks[LastTok].Text);
   Lines := State.Files[FIdx].Lines;
   if (L < 1) or (L > Length(Lines)) then
   begin
-    WriteLn(ErrOutput, 'Fragment line out of range: ', L);
-    Halt(1);
+    ErrHalt('Fragment line out of range: ' + IntToStr(L));
   end;
   LineText := Lines[L - 1];
   Before := Copy(LineText, 1, Col - 1);
   After := Copy(LineText, EndCol, MaxInt);
+  { Keep separators valid: ';' when the matched fragment carried one, otherwise
+    a space when the replacement and following text would merge into one token. }
+  if LooksLikeFlagText(FragWith) then
+  begin
+    ErrHalt('Fragment text looks like a flag ("' + Trim(FragWith) + '").');
+  end;
+  SrcLine := LineText;
+  FragEndSemi := (EndCol >= 2) and (EndCol <= Length(SrcLine) + 1) and
+                 (SrcLine[EndCol - 1] = ';');
+  TW := Trim(FragWith);
+  if TW <> '' then
+  begin
+    if FragEndSemi and (TW[Length(TW)] <> ';') then
+      FragWith := FragWith + ';'
+    else if (not FragEndSemi) and IsAlnumOrUnderscore(TW[Length(TW)]) and
+            (After <> '') and IsAlnumOrUnderscore(After[1]) then
+      FragWith := FragWith + ' ';
+  end;
+  if not QuickStatementCheck(FragWith, CheckMsg) then
+  begin
+    ErrHalt('Statement check failed: ' + CheckMsg);
+  end;
   NewLines := Copy(Lines, 0, MaxInt);
   NewLines[L - 1] := Before + FragWith + After;
   OutPath := State.Files[FIdx].FilePath;
   if Options.OutFile <> '' then OutPath := Options.OutFile;
+  ApplyEditToFile(OutPath, Lines, NewLines, False);
+end;
+
+{ Shared edit-application path for statement edits and ApplyEdit. --diff/--dry-run
+  only previews; --verify compares against the pre-edit baseline; journaling and
+  the final write happen only for real edits. ALexOnly switches the verification
+  to a lexical-only check, used for fragments living in include files. }
+procedure RunVerifyEdit(const AOutPath: string; ANewLines: TStringArray; ALexOnly: Boolean);
+var
+  TmpP, TmpN: string;
+  TmpI, VCodeLocal, TryN: Integer;
+begin
+  TmpP := '';
+  for TryN := 0 to 999 do
+  begin
+    TmpN := AOutPath + '.fpaudit.' + IntToStr(TryN) + '.tmp';
+    if not FileExists(TmpN) then begin TmpP := TmpN; Break; end;
+  end;
+  if TmpP = '' then TmpP := AOutPath + '.fpaudit.tmp';
+  FS := TFileStream.Create(TmpP, fmCreate);
+  try
+    for TmpI := 0 to High(ANewLines) do
+    begin
+      S := ANewLines[TmpI] + LineEnding;
+      if Length(S) > 0 then FS.WriteBuffer(S[1], Length(S));
+    end;
+  finally
+    FS.Free;
+  end;
+  TmpN := NormalizePath(TmpP);
+  TmpI := LoadAndLexFile(TmpN, TmpP, -1, 0);
+  if TmpI < 0 then
+  begin
+    WriteLn(ErrOutput, 'Verify failed: could not read temporary file');
+    SysUtils.DeleteFile(TmpP);
+    Halt(1);
+  end;
+  FillChar(TmpCtx, SizeOf(TmpCtx), 0);
+  TmpCtx.InInterface := False;
+  TmpCtx.ActiveRoutineIdx := -1;
+  TmpCtx.ActiveBlockIdx := -1;
+  SetLength(TmpCtx.ActiveFiles, 1);
+  TmpCtx.ActiveFiles[0] := TmpI;
+  if not ALexOnly then
+  begin
+    ParseFileTokens(TmpI, TmpCtx);
+    VCodeLocal := ComputeExitCode;
+  end
+  else
+    VCodeLocal := 0;
+  SysUtils.DeleteFile(TmpP);
+  if (CfgBaselineCompare and (VCodeLocal > BaselineExitCode)) or
+     ((not CfgBaselineCompare) and (VCodeLocal <> 0)) then
+  begin
+    { Refuse the write: plain --verify must not apply the edit either.
+      Halting here keeps "NOT applied" true, skips the contradictory
+      OK message, and makes the exit code nonzero. }
+    if RollbackMode then
+      WriteLn(ErrOutput, TAG_ADVICE + 'Rollback: file unchanged, no journal entry created - nothing to restore');
+    ErrHalt(TAG_ERROR + 'Verify FAILED: resulting source exit code ' + IntToStr(VCodeLocal) +
+      ' is worse than pre-edit baseline ' + IntToStr(BaselineExitCode) + ' - edit NOT applied');
+  end;
+  if BaselineExitCode > 0 then
+    WriteLn(Output, TAG_VERIFY + 'Verify OK: pre-existing issues remain (exit ', VCodeLocal,
+      ', baseline ', BaselineExitCode, ')')
+  else if ALexOnly then
+    WriteLn(Output, TAG_VERIFY + 'Verify OK: include source is lexically clean')
+  else
+    WriteLn(Output, TAG_VERIFY + 'Verify OK: resulting source is clean');
+end;
+
+procedure ApplyEditToFile(const AOutPath: string; ABefore, AAfter: TStringArray; ALexOnly: Boolean);
+begin
+  if Options.DiffMode and Options.VerifyMode then
+    WriteLn(ErrOutput, TAG_ADVICE + '--diff is preview-only; --verify was not applied. Re-run without --diff to apply with --verify.');
   if Options.DiffMode or Options.DryRunMode then
   begin
-    EmitUnifiedDiff(Lines, NewLines, OutPath);
+    EmitUnifiedDiff(ABefore, AAfter, AOutPath);
     Halt(0);
   end;
   if Options.VerifyMode then
+    RunVerifyEdit(AOutPath, AAfter, ALexOnly);
+  WriteLinesToFile(AOutPath, AAfter);
+  if (CfgJournalEnabled or UndoMode) and (not NoUndo) then
+    AddJournalEntry(AOutPath, ABefore, AAfter, CurrentCommandLine, JournalNote);
+  WriteLn(Output, 'Written: ', AOutPath);
+  if StmtEditMode and (LastEditTarget <> '') then
+    WriteLn(Output, TAG_TARGET, LastEditTarget, ' -> ', FileDisplay(EditFileIdx),
+      ':', LastEditStart, '-', LastEditEnd)
+  else if DoDelete or DoReplace then
   begin
-    TmpPath := OutPath + '.fpaudit.tmp';
-    FS := TFileStream.Create(TmpPath, fmCreate);
-    try
-      for I := 0 to High(NewLines) do
-      begin
-        S := NewLines[I] + LineEnding;
-        if Length(S) > 0 then FS.WriteBuffer(S[1], Length(S));
-      end;
-    finally
-      FS.Free;
-    end;
-    TmpNorm := NormalizePath(TmpPath);
-    TmpIdx := LoadAndLexFile(TmpNorm, TmpPath, -1, 0);
-    if TmpIdx < 0 then
-    begin
-      WriteLn(ErrOutput, 'Verify failed: could not read temporary file');
-      SysUtils.DeleteFile(TmpPath);
-      Halt(1);
-    end;
-    FillChar(TmpCtx, SizeOf(TmpCtx), 0);
-    TmpCtx.InInterface := False;
-    TmpCtx.ActiveRoutineIdx := -1;
-    TmpCtx.ActiveBlockIdx := -1;
-    SetLength(TmpCtx.ActiveFiles, 1);
-    TmpCtx.ActiveFiles[0] := TmpIdx;
-    ParseFileTokens(TmpIdx, TmpCtx);
-    VCode := ComputeExitCode;
-    SysUtils.DeleteFile(TmpPath);
-    if VCode <> 0 then
-    begin
-      WriteLn(ErrOutput, 'Verify FAILED: resulting source has exit code ', VCode,
-        ' - edit NOT applied');
-      Halt(1);
-    end;
-    WriteLn(Output, 'Verify OK: resulting source is clean');
+    if LastEditTarget <> '' then
+      WriteLn(Output, TAG_TARGET, LastEditTarget, ' -> lines ', EditStartLine, '-', EditEndLine,
+        ' in ', FileDisplay(EditFileIdx))
+    else
+      WriteLn(Output, TAG_TARGET + 'lines ', EditStartLine, '-', EditEndLine,
+        ' in ', FileDisplay(EditFileIdx));
+  end
+  else if DoInsert then
+  begin
+    if LastEditTarget <> '' then
+      WriteLn(Output, TAG_TARGET, LastEditTarget, ' -> insert at line ', InsertLoc,
+        ' in ', FileDisplay(EditFileIdx))
+    else
+      WriteLn(Output, TAG_TARGET + 'insert at line ', InsertLoc,
+        ' in ', FileDisplay(EditFileIdx));
   end;
-  WriteLinesToFile(OutPath, NewLines);
-  WriteLn(Output, 'Written: ', OutPath);
+  if (CfgJournalEnabled or UndoMode or RollbackMode) and (not NoUndo) and (LastJournalSeq > 0) then
+    WriteLn(Output, TAG_UNDO_HINT + 'fpctools -restore ', LastJournalSeq, ' ', AOutPath);
   Halt(0);
 end;
 
+function ResolveStrictBlockTarget(const Name, Selector: string; out BlockIdx: Integer;
+  out ErrMsg: string): Boolean;
+var
+  I, N, Found: Integer;
+  Sel, List: string;
+begin
+  Result := False;
+  BlockIdx := -1;
+  ErrMsg := '';
+  N := 0;
+  Found := -1;
+  List := '';
+  for I := 0 to High(State.LogicBlocks) do
+    if (State.LogicBlocks[I].Kind in [bkRoutine, bkForwardDecl]) and
+       StrContainsCI(State.LogicBlocks[I].LabelText, Name) then
+    begin
+      if State.LogicBlocks[I].Kind = bkForwardDecl then Sel := 'interface' else Sel := 'implementation';
+      if (Selector <> '') and (Selector <> Sel) then Continue;
+      Inc(N);
+      Found := I;
+      if List <> '' then List := List + '; ';
+      List := List + '#' + IntToStr(State.LogicBlocks[I].Id) + ' (' + Sel + ', lines ' +
+        IntToStr(State.LogicBlocks[I].StartLine) + '..' +
+        IntToStr(State.LogicBlocks[I].EndLine) + ')';
+    end;
+  if N = 0 then
+  begin
+    ErrMsg := 'No routine block named "' + Name + '"';
+    if Selector <> '' then ErrMsg := ErrMsg + ' in ' + Selector;
+    Exit;
+  end;
+  if N > 1 then
+  begin
+    ErrMsg := 'Ambiguous block replace for "' + Name + '": ' + List +
+      '. Use --implementation or --interface to select one.';
+    Exit;
+  end;
+  BlockIdx := Found;
+  Result := True;
+end;
+
+function IsStrayKindToken(const S: string): Boolean;
+var T: string;
+begin
+  T := LowerCase(Trim(S));
+  Result := (T = 'empty') or (T = 'dup') or (T = 'all') or
+            (T = 'empty,dup') or (T = 'dup,empty');
+end;
+
+function IsStrayEmptyLine(const S: string): Boolean;
+var T: string;
+begin
+  T := Trim(S);
+  Result := False;
+  if T = '' then Exit;
+  if T[1] <> ';' then Exit;
+  T := Trim(Copy(T, 2, MaxInt));
+  Result := (T = '') or (Copy(T, 1, 2) = '//') or
+            (Copy(T, 1, 1) = '{') or (Copy(T, 1, 2) = '(*');
+end;
+
+function CleanStrayEmptyLine(const S: string; out Cleaned: string): Boolean;
+var I, J, K: Integer;
+begin
+  Result := False;
+  Cleaned := S;
+  for I := 1 to Length(S) do
+    if S[I] = ';' then
+    begin
+      J := I + 1;
+      while (J <= Length(S)) and (S[J] in [' ', #9]) do Inc(J);
+      if (J <= Length(S)) and (S[J] = ';') then
+      begin
+        K := J + 1;
+        while (K <= Length(S)) and (S[K] in [' ', #9]) do Inc(K);
+        Cleaned := Copy(S, 1, J - 1) + Copy(S, K, MaxInt);
+        Result := True;
+        Exit;
+      end;
+    end;
+end;
+
+function IsStrayDuplicateLine(const A, B: string): Boolean;
+var T: string;
+begin
+  Result := False;
+  T := Trim(A);
+  if (T = '') or (T <> Trim(B)) then Exit;
+  if Length(T) < 4 then Exit;
+  if IsStrayEmptyLine(A) or IsStrayEmptyLine(B) then Exit;
+  if SameText(T, 'end;') or SameText(T, 'begin') or SameText(T, 'end') or
+     SameText(T, 'else') or SameText(T, 'end.') or SameText(T, 'repeat') or
+     SameText(T, 'until') or SameText(T, 'case') or SameText(T, 'try') or
+     SameText(T, 'finally') or SameText(T, 'except') or
+     SameText(T, 'interface') or SameText(T, 'implementation') then Exit;
+  Result := True;
+end;
+
+function ResolveStrayScope(const Target: string; out FIdx, StartLn, EndLn: Integer): Boolean;
+var N, BIdx: Integer;
+begin
+  Result := False; FIdx := -1; StartLn := 0; EndLn := 0;
+  if Target = '' then
+  begin
+    FIdx := RootIdx;
+    StartLn := 1;
+    EndLn := Length(State.Files[FIdx].Lines);
+    Result := EndLn >= 1;
+    Exit;
+  end;
+  if Length(GStmts) = 0 then BuildGlobalStmtMap;
+  if IsGSPrefix(Target) then
+  begin
+    N := StrToIntDef(Trim(Copy(Target, 3, MaxInt)), 0);
+    if (N < 1) or (N > Length(GStmts)) then Exit;
+    BIdx := GStmts[N - 1].BlockIdx;
+  end
+  else
+  begin
+    N := FindGSSemanticPathIndex(Target);
+    if N > 0 then BIdx := GStmts[N - 1].BlockIdx
+    else BIdx := ResolveBlockTargetIndex(Target);
+  end;
+  if (BIdx < 0) or (BIdx >= Length(State.LogicBlocks)) then Exit;
+  FIdx := State.LogicBlocks[BIdx].FileIdx;
+  StartLn := State.LogicBlocks[BIdx].StartLine;
+  EndLn := State.LogicBlocks[BIdx].EndLine;
+  Result := (FIdx >= 0) and (StartLn > 0) and (EndLn >= StartLn);
+end;
+
+procedure CollectStrayCandidates(const Lines: TStringArray; StartLn, EndLn: Integer;
+  const Kinds: string; out IdxList: TIntArray; out KindList: TStringArray);
+var
+  K: Integer;
+  Cleaned: string;
+  WantEmpty, WantDup: Boolean;
+
+begin
+  SetLength(IdxList, 0);
+  SetLength(KindList, 0);
+  WantEmpty := (Kinds = 'all') or (Pos('empty', Kinds) > 0);
+  WantDup := (Kinds = 'all') or (Pos('dup', Kinds) > 0);
+  for K := 0 to High(Lines) do
+  begin
+    if (K + 1 < StartLn) or (K + 1 > EndLn) then Continue;
+    if WantEmpty and (IsStrayEmptyLine(Lines[K]) or CleanStrayEmptyLine(Lines[K], Cleaned)) then
+    begin
+      SetLength(IdxList, Length(IdxList) + 1);
+      IdxList[High(IdxList)] := K;
+      SetLength(KindList, Length(KindList) + 1);
+      KindList[High(KindList)] := 'empty';
+    end
+    else if WantDup and (K + 2 <= EndLn) and (K + 1 <= High(Lines)) and
+            IsStrayDuplicateLine(Lines[K], Lines[K + 1]) then
+    begin
+      SetLength(IdxList, Length(IdxList) + 1);
+      IdxList[High(IdxList)] := K + 1;
+      SetLength(KindList, Length(KindList) + 1);
+      KindList[High(KindList)] := 'dup';
+    end;
+  end;
+end;
+
 procedure ApplyEdit(RootFileIdx: Integer);
+var
+  BI: Integer;
+  ErrMsg: string;
+  IdxList: TIntArray;
+  KindList: TStringArray;
+  Skip: array of Boolean;
+  Cleaned: string;
+  IsMid: Boolean;
 begin
 { Apply edit operations: --delete, --replace, --insert }
 if EditFileIdx < 0 then EditFileIdx := RootFileIdx;
+  if StrayListMode or StrayDeleteMode then
+  begin
+    if not ResolveStrayScope(SearchInTarget, EditFileIdx, StartLn, EndLn) then
+    begin
+      ErrHalt('Stray scope not found: ' + SearchInTarget);
+    end;
+    Lines := State.Files[EditFileIdx].Lines;
+    CollectStrayCandidates(Lines, StartLn, EndLn, StrayKinds, IdxList, KindList);
+    if Length(IdxList) = 0 then
+    begin
+      WriteLn(Output, 'No stray candidates found in scope: ', SearchInTarget);
+      Halt(0);
+    end;
+    if StrayListMode then
+    begin
+      WriteLn(Output, 'Kind  Line  Text');
+      for I := 0 to High(IdxList) do
+        WriteLn(Output, Format('%-5s %-5d %s',
+          [KindList[I], IdxList[I] + 1, Trim(Lines[IdxList[I]])]));
+      Halt(0);
+    end;
+    SetLength(Skip, Length(Lines));
+    for I := 0 to High(Skip) do Skip[I] := False;
+    for I := 0 to High(IdxList) do Skip[IdxList[I]] := True;
+    SetLength(NewLines, 0);
+    for K := 0 to High(Lines) do
+    begin
+      if Skip[K] then
+      begin
+        IsMid := False;
+        Cleaned := '';
+        for I := 0 to High(IdxList) do
+          if IdxList[I] = K then
+          begin
+            IsMid := (not IsStrayEmptyLine(Lines[K])) and
+                     CleanStrayEmptyLine(Lines[K], Cleaned);
+            Break;
+          end;
+        if IsMid then
+        begin
+          SetLength(NewLines, Length(NewLines) + 1);
+          NewLines[High(NewLines)] := Cleaned;
+        end;
+        Continue;
+      end;
+      SetLength(NewLines, Length(NewLines) + 1);
+      NewLines[High(NewLines)] := Lines[K];
+    end;
+    LastEditTarget := SearchInTarget;
+    if LastEditTarget = '' then LastEditTarget := '<file>';
+    LastEditStart := IdxList[0] + 1;
+    LastEditEnd := IdxList[High(IdxList)] + 1;
+    EditStartLine := LastEditStart;
+    EditEndLine := LastEditEnd;
+    OutPath := Options.TargetFile;
+    if EditFileIdx <> RootFileIdx then OutPath := State.Files[EditFileIdx].FilePath;
+    if Options.OutFile <> '' then OutPath := Options.OutFile;
+    ApplyEditToFile(OutPath, Lines, NewLines, EditFileIdx <> RootFileIdx);
+    Exit;
+  end;
+
 if DoDelete or DoReplace or DoInsert then
 begin
   { load file contents for --insert-file / --replace-file }
   SetLength(InsertLines, 0);
+  { A missing snippet/replacement file must be a hard error: otherwise the edit
+    proceeds with empty text and silently destroys the target. }
+  if (InsertFilePath <> '') and (not FileExists(InsertFilePath)) then
+    ErrHalt('File not found: ' + InsertFilePath);
   if (InsertFilePath <> '') and FileExists(InsertFilePath) then
   begin
     ReadEntireFile(InsertFilePath, FileText);
@@ -10546,8 +13516,7 @@ begin
     end;
     if not ResolveTargetToLines(ResolvedTarget, InsertAfterMode, StartLn, EndLn) then
     begin
-      WriteLn(ErrOutput, 'Insert target not found: ', ResolvedTarget);
-      Halt(1);
+      ErrHalt('Insert target not found: ' + ResolvedTarget);
     end;
     InsertLoc := IntToStr(StartLn);
   end;
@@ -10556,20 +13525,27 @@ begin
   EditEndLine := 1;
   if DoDelete or DoReplace then
   begin
+    if StrictBlockReplace and DoReplace and (Copy(ReplaceTarget, 1, 1) <> '#') and
+       (Pos('-', ReplaceTarget) = 0) then
+    begin
+      if not ResolveStrictBlockTarget(ReplaceTarget, BlockReplaceSelector, BI, ErrMsg) then
+      begin
+        ErrHalt(ErrMsg);
+      end;
+      ReplaceTarget := '#' + IntToStr(State.LogicBlocks[BI].Id);
+    end;
     if DoDelete then
     begin
       if not ResolveTargetToLines(DeleteTarget, False, StartLn, EndLn) then
       begin
-        WriteLn(ErrOutput, 'Delete target not found: ', DeleteTarget);
-        Halt(1);
+        ErrHalt('Delete target not found: ' + DeleteTarget);
       end;
     end
     else
     begin
       if not ResolveTargetToLines(ReplaceTarget, False, StartLn, EndLn) then
       begin
-        WriteLn(ErrOutput, 'Replace target not found: ', ReplaceTarget);
-        Halt(1);
+        ErrHalt('Replace target not found: ' + ReplaceTarget);
       end;
     end;
     EditStartLine := StartLn;
@@ -10578,17 +13554,25 @@ begin
     begin
       if DoDelete and (Pos('-', DeleteTarget) > 0) and
          (StrToIntDef(Copy(DeleteTarget, 1, Pos('-', DeleteTarget) - 1), 0) > 0) then
-        WriteLn(ErrOutput, 'DEPRECATED: numeric line-range edit target "', DeleteTarget,
+        WriteLn(ErrOutput, TAG_DEPRECATED + 'numeric line-range edit target "', DeleteTarget,
           '". Use -gsline <path> and -stmt-delete <path>, or -replace-fragment <container> <fragment> <text>.');
-      if DoReplace and (Pos('-', ReplaceTarget) > 0) and
+      if DoReplace and (not StrictRangeReplace) and (Pos('-', ReplaceTarget) > 0) and
          (StrToIntDef(Copy(ReplaceTarget, 1, Pos('-', ReplaceTarget) - 1), 0) > 0) then
-        WriteLn(ErrOutput, 'DEPRECATED: numeric line-range edit target "', ReplaceTarget,
+        WriteLn(ErrOutput, TAG_DEPRECATED + 'numeric line-range edit target "', ReplaceTarget,
           '". Use -gsline <path> and -stmt-replace <path>, or -replace-fragment <container> <fragment> <text>.');
     end;
     if DoDelete and (DeleteTarget <> '') and (Copy(DeleteTarget,1,1) <> '#') and (Pos('-', DeleteTarget) = 0) and (EndLn > StartLn) then
-      WriteLn(ErrOutput, 'Warning: delete target "', DeleteTarget, '" resolves to block lines ', IntToStr(StartLn), '..', IntToStr(EndLn), ' (', IntToStr(EndLn - StartLn + 1), ' lines); the whole block will be deleted. Use --in <container>, #id, or an explicit start-end range.');
+      WriteLn(ErrOutput, TAG_WARNING + 'delete target "', DeleteTarget, '" resolves to block lines ', IntToStr(StartLn), '..', IntToStr(EndLn), ' (', IntToStr(EndLn - StartLn + 1), ' lines); the whole block will be deleted. Use --in <container>, #id, or an explicit start-end range.');
     if DoReplace and (ReplaceTarget <> '') and (Copy(ReplaceTarget,1,1) <> '#') and (Pos('-', ReplaceTarget) = 0) and (EndLn > StartLn) then
-      WriteLn(ErrOutput, 'Warning: replace target "', ReplaceTarget, '" resolves to block lines ', IntToStr(StartLn), '..', IntToStr(EndLn), ' (', IntToStr(EndLn - StartLn + 1), ' lines); the whole block will be replaced. Use --in <container>, #id, or an explicit start-end range.');
+      WriteLn(ErrOutput, TAG_WARNING + 'replace target "', ReplaceTarget, '" resolves to block lines ', IntToStr(StartLn), '..', IntToStr(EndLn), ' (', IntToStr(EndLn - StartLn + 1), ' lines); the whole block will be replaced. Use --in <container>, #id, or an explicit start-end range.');
+  end;
+
+  { --file is the replacement-text source for block/range/simple replaces too }
+  if (ReplacementFilePath <> '') and (not StmtEditMode) then
+  begin
+    if not ReadEntireFile(ReplacementFilePath, FileText) then
+      ErrHalt('File not found: ' + ReplacementFilePath);
+    ReplaceText := FileText;
   end;
 
 { Build new file content via helper }
@@ -10614,7 +13598,7 @@ begin
     if DoInsert then InsertedText := Options.InsertText;
     if DoReplace then InsertedText := ReplaceText;
     InsertedText := Trim(InsertedText);
-    if (Copy(InsertedText, 1, 8) = 'function') or (Copy(InsertedText, 1, 9) = 'procedure') then
+    if MatchWordIndex(GetNext(InsertedText, ' ('), 'function,procedure') > 0 then
     begin
       { extract signature: first line up to ';' }
       SigEnd := Pos(';', InsertedText);
@@ -10625,7 +13609,7 @@ begin
         { find first function/procedure in NewLines and insert before it }
         for I := 0 to High(NewLines) do
         begin
-          if (Copy(Trim(NewLines[I]), 1, 8) = 'function') or (Copy(Trim(NewLines[I]), 1, 9) = 'procedure') then
+          if MatchWordIndex(GetNext(Trim(NewLines[I]), ' ('), 'function,procedure') > 0 then
           begin
             { insert forward decl before this line }
             SetLength(NewLines, Length(NewLines) + 1);
@@ -10646,66 +13630,7 @@ begin
     OutPath := State.Files[EditFileIdx].FilePath;
   if Options.OutFile <> '' then OutPath := Options.OutFile;
 
-  { --verify: write to temp, parse, revert on failure }
-  if Options.VerifyMode then
-  begin
-    TmpPath := OutPath + '.fpaudit.tmp';
-    FS := TFileStream.Create(TmpPath, fmCreate);
-    try
-      for I := 0 to High(NewLines) do
-      begin
-        S := NewLines[I] + LineEnding;
-        if Length(S) > 0 then FS.WriteBuffer(S[1], Length(S));
-      end;
-    finally
-      FS.Free;
-    end;
-    TmpNorm := NormalizePath(TmpPath);
-    TmpIdx := LoadAndLexFile(TmpNorm, TmpPath, -1, 0);
-    if TmpIdx < 0 then
-    begin
-      WriteLn(ErrOutput, 'Verify failed: could not read temporary file');
-      SysUtils.DeleteFile(TmpPath);
-      Halt(1);
-    end;
-    FillChar(TmpCtx, SizeOf(TmpCtx), 0);
-    TmpCtx.InInterface := False;
-    TmpCtx.ActiveRoutineIdx := -1;
-    TmpCtx.ActiveBlockIdx := -1;
-    SetLength(TmpCtx.ActiveFiles, 1);
-    TmpCtx.ActiveFiles[0] := TmpIdx;
-    if EditFileIdx = RootFileIdx then
-    begin
-      ParseFileTokens(TmpIdx, TmpCtx);
-      VCode := ComputeExitCode;
-    end
-    else
-      VCode := 0; { include fragments are not standalone programs; lexical check only }
-    SysUtils.DeleteFile(TmpPath);
-    if VCode <> 0 then
-    begin
-      WriteLn(ErrOutput, 'Verify FAILED: resulting source has exit code ', VCode,
-        ' - edit NOT applied');
-      Halt(1);
-    end;
-    if EditFileIdx = RootFileIdx then
-      WriteLn(Output, 'Verify OK: resulting source is clean')
-    else
-      WriteLn(Output, 'Verify OK: include source is lexically clean');
-  end;
-
-  if Options.DiffMode or Options.DryRunMode then
-  begin
-    EmitUnifiedDiff(Lines, NewLines, OutPath);
-    Halt(0);
-  end
-  else
-  begin
-    WriteLinesToFile(OutPath, NewLines);
-    WriteLn(Output, 'Written: ', OutPath);
-  end;
-
-  Halt(0);
+  ApplyEditToFile(OutPath, Lines, NewLines, EditFileIdx <> RootFileIdx);
 end;
 end;
 
@@ -10812,7 +13737,7 @@ begin
     begin
       SkipLine := False;
       L := Trim(Lines[I]);
-      if (Copy(L, 1, 8) = 'function') or (Copy(L, 1, 9) = 'procedure') then
+      if MatchWordIndex(GetNext(L, ' ('), 'function,procedure') > 0 then
         if Pos('forward;', LowerCase(L)) > 0 then
         begin
           FName := ExtractRoutineName(L);
@@ -10826,7 +13751,7 @@ begin
                  (LowerCase(Fwds[J].Signature) <> LowerCase(Fwds[J].ImplSignature)) then
               begin
                 SetLength(NewLines, Length(NewLines) + 1);
-                NewLines[High(NewLines)] := Fwds[J].ImplSignature + '; forward;';
+                NewLines[High(NewLines)] := StripEnd(Trim(Fwds[J].ImplSignature), '; ') + '; forward;';
                 SkipLine := True;
                 WriteLn(Output, 'Fixed forward: ', Fwds[J].Name);
               end;
@@ -10837,7 +13762,7 @@ begin
         NewLines[High(NewLines)] := Lines[I];
       end;
       { after an implementation that needs a forward, insert one before it }
-      if (Copy(L, 1, 8) = 'function') or (Copy(L, 1, 9) = 'procedure') then
+      if MatchWordIndex(GetNext(L, ' ('), 'function,procedure') > 0 then
         if Pos('forward;', LowerCase(L)) = 0 then
         begin
           FName := ExtractRoutineName(L);
@@ -10876,30 +13801,126 @@ end;
 end;
 
 
+procedure AddJsonHeader(SL: TStringList);
+begin
+  SL.Add('{');
+  SL.Add('  "schema_version": ' + IntToStr(JSON_SCHEMA_VERSION) + ',');
+  SL.Add('  "tool_version": "' + FPCAUDIT_VERSION + '",');
+  SL.Add('  "parser_version": ' + IntToStr(FPCAUDIT_PARSER_VERSION) + ',');
+end;
+
+procedure EmitSLAndFree(SL: TStringList);
+var
+  I: Integer;
+begin
+  for I := 0 to SL.Count - 1 do
+    WriteLn(Output, SL[I]);
+  SL.Free;
+end;
 procedure EmitOutputStage;
 var
-  ReadFIdx, ReadLine, ScopeStart, ScopeEnd: Integer;
+  ReadFIdx, ReadLine, ReadGS, ScopeStart, ScopeEnd, SF, SA, SB: Integer;
+  ErrStr: string;
+  SL: TStringList;
+  SHits: TSearchHitArray;
 begin
 ExitCode := ComputeExitCode;
-if Options.ReadFullMode <> '' then
-begin
-  ReadFIdx := RootIdx;
-  ReadLine := Options.ReadFullLine;
-  if Options.ScopeBlockIdx >= 0 then
+  if (Options.LinesSliceSpec <> '') and (not LinesWithReport) then
   begin
-    ScopeStart := State.LogicBlocks[Options.ScopeBlockIdx].StartLine;
-    ScopeEnd := State.LogicBlocks[Options.ScopeBlockIdx].EndLine;
-    ReadFIdx := State.LogicBlocks[Options.ScopeBlockIdx].FileIdx;
-    ReadLine := ScopeStart + Options.ReadFullLine - 1;
-    if (ReadLine < ScopeStart) or (ReadLine > ScopeEnd) then
-    begin
-      WriteLn(ErrOutput, 'Read-full line outside --in scope: ', Options.ReadFullLine);
-      Halt(1);
-    end;
+    SL := TStringList.Create;
+      if Options.JsonMode then
+      begin
+        AddJsonHeader(SL);
+        if not ParseLinesSliceSpec(Options.LinesSliceSpec, SF, SA, SB, ErrStr) then
+          SL.Add('  "error": "' + JsonEscape(ErrStr) + '"')
+        else
+        begin
+          if SA < 1 then SA := 1;
+          if SA > Length(State.Files[SF].Lines) then SA := Length(State.Files[SF].Lines);
+          if SB > Length(State.Files[SF].Lines) then SB := Length(State.Files[SF].Lines);
+          if SB < SA then SB := SA;
+          SL.Add('  "file": "' + JsonEscape(FileDisplay(SF)) + '",');
+          SL.Add('  "start_line": ' + IntToStr(SA) + ',');
+          SL.Add('  "end_line": ' + IntToStr(SB) + ',');
+          SL.Add('  "lines": [');
+          for I := SA to SB do
+            SL.Add('    {"line": ' + IntToStr(I) + ', "text": "' +
+              JsonEscape(GetLineRaw(SF, I)) + '"}' + JsonSep(I = SB));
+          SL.Add('  ]');
+        end;
+        SL.Add('}');
+      end
+      else
+        EmitTextLinesSlice(SL);
+      EmitSLAndFree(SL);
+    Halt(0);
   end;
-  EmitReadFull(ReadFIdx, ReadLine, Options.ReadFullMode, Options.AddInclude, Options.AddBlock);
-  Halt(0);
-end
+  if (Options.SearchPattern <> '') and (not LinesWithReport) then
+  begin
+    SL := TStringList.Create;
+      if Options.JsonMode then
+      begin
+        SHits := GetScopedSearchHits(Options.SearchPattern, Options.SearchInTarget);
+        AddJsonHeader(SL);
+        SL.Add('  "pattern": "' + JsonEscape(Options.SearchPattern) + '",');
+        SL.Add('  "matches": [');
+        for I := 0 to High(SHits) do
+          SL.Add('    {"file": "' + JsonEscape(FileDisplay(SHits[I].FileIdx)) +
+            '", "line": ' + IntToStr(SHits[I].StartLine) +
+            ', "col": ' + IntToStr(SHits[I].Col) +
+            ', "snippet": "' + JsonEscape(SHits[I].Snippet) + '"}' +
+            JsonSep(I = High(SHits)));
+        SL.Add('  ]');
+        SL.Add('}');
+      end
+      else
+        EmitTextSearch(SL);
+      EmitSLAndFree(SL);
+    Halt(ExitCode);
+  end;
+  if Options.ReadFullMode <> '' then
+  begin
+    ReadFIdx := RootIdx;
+    ReadLine := Options.ReadFullLine;
+    if (Options.ReadFullMode = 'statement') and (Options.ReadFullTarget <> '') and
+       (IsGSPrefix(Options.ReadFullTarget) or (Pos('.', Options.ReadFullTarget) > 0)) then
+    begin
+      if Length(GStmts) = 0 then BuildGlobalStmtMap;
+      if IsGSPrefix(Options.ReadFullTarget) then
+        ReadGS := StrToIntDef(Trim(Copy(Options.ReadFullTarget, 3, MaxInt)), 0)
+      else
+        ReadGS := FindGSSemanticPathIndex(Options.ReadFullTarget);
+      if (ReadGS < 1) or (ReadGS > Length(GStmts)) then
+      begin
+        EmitGSPathAdvice(Options.ReadFullTarget);
+        ErrHalt('Read-full target not found: ' + Options.ReadFullTarget);
+      end;
+      ReadFIdx := GStmts[ReadGS - 1].FileIdx;
+      ReadLine := GStmts[ReadGS - 1].StartLine;
+      if (GStmts[ReadGS - 1].StartLine = GStmts[ReadGS - 1].EndLine) then
+      begin
+        WriteLn(Output, '--- read-full statement line ', ReadLine, ' ---');
+        WriteLn(Output, ExactStatementText(ReadFIdx,
+          GStmts[ReadGS - 1].StartLine, GStmts[ReadGS - 1].StartCol,
+          GStmts[ReadGS - 1].EndLine, GStmts[ReadGS - 1].EndCol));
+        Halt(0);
+      end;
+    end
+    else if Options.ScopeBlockIdx >= 0 then
+    begin
+      ScopeStart := State.LogicBlocks[Options.ScopeBlockIdx].StartLine;
+      ScopeEnd := State.LogicBlocks[Options.ScopeBlockIdx].EndLine;
+      ReadFIdx := State.LogicBlocks[Options.ScopeBlockIdx].FileIdx;
+      ReadLine := ScopeStart + Options.ReadFullLine - 1;
+      if (ReadLine < ScopeStart) or (ReadLine > ScopeEnd) then
+      begin
+        ErrHalt('Read-full line outside --in scope: ' + IntToStr(Options.ReadFullLine));
+      end;
+    end;
+    EmitReadFull(ReadFIdx, ReadLine, Options.ReadFullMode, Options.AddInclude, Options.AddBlock);
+    Halt(0);
+  end
+
 else if Options.FilterPattern <> '' then
 Write(BuildFilterReport)
 else if Options.JsonMode then
@@ -10912,11 +13933,380 @@ Halt(ExitCode);
 end;
 
 
+procedure CopyFileLines(FIdx: Integer; out OldLines, NewLines: TStringArray);
+var
+  I: Integer;
+begin
+  SetLength(OldLines, Length(State.Files[FIdx].Lines));
+  for I := 0 to High(State.Files[FIdx].Lines) do
+    OldLines[I] := State.Files[FIdx].Lines[I];
+  SetLength(NewLines, Length(OldLines));
+  for I := 0 to High(OldLines) do
+    NewLines[I] := OldLines[I];
+end;
+procedure RunRename(const OldName, NewName: string);
+var
+  FIdx, I, J, N, LineNo, ColNo, LenVal: Integer;
+  Toks: TRawTokenArray;
+  OldLines, NewLines: TStringArray;
+  HitLines, HitCols, HitLens: TIntArray;
+  LText, Prefix, Suffix, LowOld: string;
+  Changed: Boolean;
+  BM: TBlockMatch;
+  HasScope, InScope: Boolean;
+  ScopeStart, ScopeEnd, ScopeFile, Total: Integer;
+begin
+  LowOld := LowerCase(Trim(OldName));
+  if LowOld = '' then
+  begin
+    ErrHalt(TAG_ERROR + 'Rename requires a non-empty old name');
+  end;
+  if Trim(NewName) = '' then
+  begin
+    ErrHalt(TAG_ERROR + 'Rename requires a non-empty new name');
+  end;
+  HasScope := Trim(Options.SearchInTarget) <> '';
+  if HasScope then
+  begin
+    BM := FindScopedBlockMatch(Options.SearchInTarget);
+    if (not BM.Found) or (BM.BlockIdx < 0) or (BM.BlockIdx >= Length(State.LogicBlocks)) then
+    begin
+      ErrHalt(TAG_ERROR + 'Rename scope not found: ' + Options.SearchInTarget);
+    end;
+    ScopeStart := State.LogicBlocks[BM.BlockIdx].StartLine;
+    ScopeEnd := State.LogicBlocks[BM.BlockIdx].EndLine;
+    ScopeFile := State.LogicBlocks[BM.BlockIdx].FileIdx;
+  end
+  else
+  begin
+    ScopeStart := 0;
+    ScopeEnd := 0;
+    ScopeFile := -1;
+  end;
+
+  Total := 0;
+  for FIdx := 0 to High(State.Files) do
+  begin
+    if HasScope and (FIdx <> ScopeFile) then Continue;
+    Toks := State.Files[FIdx].Tokens;
+    CopyFileLines(FIdx, OldLines, NewLines);
+    SetLength(HitLines, 0);
+    SetLength(HitCols, 0);
+    SetLength(HitLens, 0);
+    for I := 0 to High(Toks) do
+    begin
+      if Toks[I].Kind <> tkIdent then Continue;
+      if RenameCaseSensitive then begin if Toks[I].Text <> Trim(OldName) then Continue; end else if Toks[I].Lower <> LowOld then Continue; if RenameExcludeBuiltins and IsSysRoutineName(Toks[I].Text) then Continue; if RenameExcludeUnit and (I > 0) and ((Toks[I - 1].Lower = 'unit') or (Toks[I - 1].Lower = 'program') or (Toks[I - 1].Lower = 'library') or (Toks[I - 1].Lower = 'package')) then Continue;
+      InScope := (not HasScope) or
+        ((Toks[I].Line >= ScopeStart) and (Toks[I].Line <= ScopeEnd));
+      if not InScope then Continue;
+      N := Length(HitLines);
+      SetLength(HitLines, N + 1);
+      SetLength(HitCols, N + 1);
+      SetLength(HitLens, N + 1);
+      HitLines[N] := Toks[I].Line;
+      HitCols[N] := Toks[I].Col;
+      HitLens[N] := Length(Toks[I].Text);
+    end;
+    if Length(HitLines) = 0 then Continue;
+
+    { Insertion sort: line ascending, column descending. }
+    for I := 1 to High(HitLines) do
+    begin
+      LineNo := HitLines[I];
+      ColNo := HitCols[I];
+      LenVal := HitLens[I];
+      J := I - 1;
+      while (J >= 0) and ((HitLines[J] > LineNo) or
+            ((HitLines[J] = LineNo) and (HitCols[J] < ColNo))) do
+      begin
+        HitLines[J+1] := HitLines[J];
+        HitCols[J+1] := HitCols[J];
+        HitLens[J+1] := HitLens[J];
+        Dec(J);
+      end;
+      HitLines[J+1] := LineNo;
+      HitCols[J+1] := ColNo;
+      HitLens[J+1] := LenVal;
+    end;
+
+    { Apply right-to-left (descending column) so earlier columns stay valid. }
+    for I := 0 to High(HitLines) do
+    begin
+      LineNo := HitLines[I];
+      ColNo := HitCols[I];
+      LenVal := HitLens[I];
+      if (LineNo >= 1) and (LineNo <= Length(NewLines)) then
+      begin
+        LText := NewLines[LineNo - 1];
+        if (ColNo >= 1) and (ColNo <= Length(LText)) then
+        begin
+          Prefix := Copy(LText, 1, ColNo - 1);
+          Suffix := Copy(LText, ColNo + LenVal, MaxInt);
+          NewLines[LineNo - 1] := Prefix + NewName + Suffix;
+          Inc(Total);
+        end;
+      end;
+    end;
+
+    Changed := False;
+    for I := 0 to High(OldLines) do
+      if OldLines[I] <> NewLines[I] then
+      begin
+        Changed := True;
+        Break;
+      end;
+    if Changed then
+    begin
+      if Options.DiffMode or Options.DryRunMode then
+        EmitUnifiedDiff(OldLines, NewLines, State.Files[FIdx].FilePath)
+      else
+      begin
+        WriteLinesToFile(State.Files[FIdx].FilePath, NewLines);
+        if (CfgJournalEnabled or UndoMode) and (not NoUndo) then
+          AddJournalEntry(State.Files[FIdx].FilePath, OldLines, NewLines,
+            CurrentCommandLine, JournalNote);
+        WriteLn(Output, 'Written: ', State.Files[FIdx].FilePath);
+      end;
+    end;
+  end;
+
+  WriteLn(Output, 'Rename: ', Total, ' occurrence(s) of ', OldName, ' -> ', NewName);
+  if Total = 0 then
+  begin
+    ErrHalt(TAG_ADVICE + 'No identifier occurrences found; use -search to confirm the name.');
+  end;
+end;
+
+procedure RunUsesEdit(const UnitName: string; AddMode: Boolean);
+var
+  FIdx, I, J, UsesIdx, EndIdx, Depth, ItemCount, DelFrom, DelTo, SpanEnd, LastUsesLine: Integer;
+  Toks: TRawTokenArray;
+  OldLines, NewLines: TStringArray;
+  LText, LowUnit: string;
+  Found: Boolean;
+begin
+  if Trim(UnitName) = '' then
+  begin
+    ErrHalt(TAG_ERROR + 'uses edit requires a unit name');
+  end;
+  FIdx := RootIdx;
+  Toks := State.Files[FIdx].Tokens;
+  UsesIdx := -1;
+  for I := 0 to High(Toks) do
+    if (Toks[I].Kind = tkIdent) and (Toks[I].Lower = 'uses') then
+    begin
+      UsesIdx := I;
+      Break;
+    end;
+  if UsesIdx < 0 then
+  begin
+    ErrHalt(TAG_ERROR + 'No uses clause found in ' + ExtractFileName(State.Files[FIdx].FilePath));
+  end;
+  EndIdx := -1;
+  Depth := 0;
+  for I := UsesIdx + 1 to High(Toks) do
+  begin
+    if Toks[I].Text = '(' then Inc(Depth)
+    else if Toks[I].Text = ')' then Dec(Depth)
+    else if (Toks[I].Text = ';') and (Depth = 0) then
+    begin
+      EndIdx := I;
+      Break;
+    end;
+  end;
+  if EndIdx < 0 then
+  begin
+    ErrHalt(TAG_ERROR + 'Unterminated uses clause');
+  end;
+
+  CopyFileLines(FIdx, OldLines, NewLines);
+
+  LowUnit := LowerCase(Trim(UnitName));
+  ItemCount := EndIdx - UsesIdx - 1;
+
+  if AddMode then
+  begin
+    Found := False;
+    for I := UsesIdx + 1 to EndIdx - 1 do
+      if (Toks[I].Kind = tkIdent) and (Toks[I].Lower = LowUnit) then
+      begin
+        Found := True;
+        Break;
+      end;
+    if Found then
+    begin
+      ErrHalt(TAG_ERROR + 'Unit already in uses clause: ' + UnitName);
+    end;
+    I := Toks[EndIdx].Line - 1;
+    LText := NewLines[I];
+    if ItemCount > 0 then
+      NewLines[I] := Copy(LText, 1, Toks[EndIdx].Col - 1) + ', ' + Trim(UnitName) +
+        Copy(LText, Toks[EndIdx].Col, MaxInt)
+    else
+      NewLines[I] := StripEnd(Copy(LText, 1, Toks[EndIdx].Col - 1), ' ') + ' ' + Trim(UnitName) + ' ' +
+        Copy(LText, Toks[EndIdx].Col, MaxInt);
+    WriteLn(Output, 'uses-add: ', UnitName);
+  end
+  else
+  begin
+    Found := False;
+    for I := UsesIdx + 1 to EndIdx - 1 do
+    begin
+      if (Toks[I].Kind = tkIdent) and (Toks[I].Lower = LowUnit) then
+      begin
+        if (I > UsesIdx + 1) and (Toks[I-1].Text = ',') then
+        begin
+          if Toks[I-1].Line = Toks[I].Line then
+          begin
+            DelFrom := Toks[I-1].Col;
+            DelTo := Toks[I].Col + Length(Toks[I].Text) - 1;
+            LText := NewLines[Toks[I].Line - 1];
+            NewLines[Toks[I].Line - 1] := Copy(LText, 1, DelFrom - 1) +
+              Copy(LText, DelTo + 1, MaxInt);
+          end
+          else
+          begin
+            { unit begins on its own line after a trailing comma on the
+              previous line: blank the whole unit line; the previous comma
+              still separates the surrounding units. }
+            NewLines[Toks[I].Line - 1] := '';
+          end;
+        end
+        else if (I + 1 < EndIdx) and (Toks[I+1].Text = ',') and
+                (Toks[I+1].Line = Toks[I].Line) then
+        begin
+          DelFrom := Toks[I].Col;
+          DelTo := Toks[I+1].Col + Length(Toks[I+1].Text) - 1;
+          LText := NewLines[Toks[I].Line - 1];
+          NewLines[Toks[I].Line - 1] := Copy(LText, 1, DelFrom - 1) +
+            Copy(LText, DelTo + 1, MaxInt);
+        end
+        else
+        begin
+          DelFrom := Toks[I].Col;
+          DelTo := Toks[I].Col + Length(Toks[I].Text) - 1;
+          LText := NewLines[Toks[I].Line - 1];
+          NewLines[Toks[I].Line - 1] := Copy(LText, 1, DelFrom - 1) +
+            Copy(LText, DelTo + 1, MaxInt);
+        end;
+        Found := True;
+        Break;
+      end;
+    end;
+    if not Found then
+    begin
+      ErrHalt(TAG_ERROR + 'Unit not in uses clause: ' + UnitName);
+    end;
+    { Clean only the uses span, never the whole file. }
+    for I := Toks[UsesIdx].Line - 1 to Toks[EndIdx].Line - 1 do
+    begin
+      while Pos(',,', NewLines[I]) > 0 do
+        NewLines[I] := StringReplace(NewLines[I], ',,', ',', [rfReplaceAll]);
+      while Pos(', ;', NewLines[I]) > 0 do
+        NewLines[I] := StringReplace(NewLines[I], ', ;', ';', [rfReplaceAll]);
+      while Pos(',  ', NewLines[I]) > 0 do
+        NewLines[I] := StringReplace(NewLines[I], ',  ', ', ', [rfReplaceAll]);
+    end;
+    { Remove blank lines left inside the uses span; adjust the bound as lines shift. }
+    I := Toks[UsesIdx].Line - 1;
+    SpanEnd := Toks[EndIdx].Line - 1;
+    while I <= High(NewLines) do
+    begin
+      if (I <= SpanEnd) and (Trim(NewLines[I]) = '') then
+      begin
+        for J := I to High(NewLines) - 1 do
+          NewLines[J] := NewLines[J + 1];
+        SetLength(NewLines, Length(NewLines) - 1);
+        Dec(SpanEnd);
+      end
+      else
+        Inc(I);
+    end;
+    { A trailing comma on the last remaining uses line becomes ';'. }
+    LastUsesLine := -1;
+    for I := Toks[UsesIdx].Line - 1 to SpanEnd do
+      if (I < Length(NewLines)) and (Trim(NewLines[I]) <> '') then
+        LastUsesLine := I;
+    if LastUsesLine >= 0 then
+    begin
+      LText := StripEnd(NewLines[LastUsesLine], ' ' + #9);
+      if (LText <> '') and (LText[Length(LText)] = ',') then
+        NewLines[LastUsesLine] := Copy(LText, 1, Length(LText) - 1) + ';';
+    end;
+    WriteLn(Output, 'uses-remove: ', UnitName);
+  end;
+
+  if Options.DiffMode or Options.DryRunMode then
+    EmitUnifiedDiff(OldLines, NewLines, State.Files[FIdx].FilePath)
+  else
+  begin
+    WriteLinesToFile(State.Files[FIdx].FilePath, NewLines);
+    if (CfgJournalEnabled or UndoMode) and (not NoUndo) then
+      AddJournalEntry(State.Files[FIdx].FilePath, OldLines, NewLines,
+        CurrentCommandLine, JournalNote);
+    WriteLn(Output, 'Written: ', State.Files[FIdx].FilePath);
+  end;
+end;
+procedure TakeTwoArgs(var I: Integer; var Target, Value: string; const Usage: string);
+begin
+  { Shared two-argument intake for -insert-before/-insert-after/-insert-file-*/
+    -replace-file/--replace style commands; halts with the usage message
+    when both values are not present. }
+  if I + 2 <= ParamCount then
+  begin
+    Inc(I);
+    Target := ParamStr(I);
+    Inc(I);
+    Value := ParamStr(I);
+  end
+  else
+    ErrHalt(Usage);
+end;
+
+procedure ScanJournalIntArg(var I: Integer);
+begin
+  { Consume an optional integer argument in one of the next three positions,
+    handling "-cmd --flag 3 file.pas" spellings. }
+  if (I + 1 <= ParamCount) and TryStrToInt(ParamStr(I + 1), JournalArg) then Inc(I)
+  else if (I + 2 <= ParamCount) and TryStrToInt(ParamStr(I + 2), JournalArg) then Inc(I, 2)
+  else if (I + 3 <= ParamCount) and TryStrToInt(ParamStr(I + 3), JournalArg) then Inc(I, 3);
+end;
+
+function ExtractLinesSliceFile(const Spec: string): string;
+var P, K: Integer; R: string; Digits: Boolean;
+begin
+  { File part of a -lines slice spec: 'dir\file.pas:5-8' -> 'dir\file.pas'.
+    A trailing digits/digits-digits range is stripped; a bare path with no
+    range (including drive-letter colons) is returned unchanged. }
+  Result := Spec;
+  P := LastDelimiter(':', Spec);
+  if P <= 1 then Exit;
+  R := Copy(Spec, P + 1, MaxInt);
+  Digits := (R <> '');
+  for K := 1 to Length(R) do
+    if (not (R[K] in ['0'..'9', '-'])) then Digits := False;
+  if Digits then
+    Result := Copy(Spec, 1, P - 1);
+end;
+
 begin
 SetAllReportSections(ReportOpts, True);
 TargetFile := '';
 OutlineMode := False;
 CheckOnly := False;
+CheckProjectMode := False;
+ProjectExitCode := 0;
+BatchMode := False;
+BatchPath := '';
+CompileMode := False;
+CompilerOverride := '';
+RenameMode := False;
+RenameOld := ''; RenameCaseSensitive := False; RenameExcludeBuiltins := True; RenameExcludeUnit := True;
+RenameNew := '';
+UsesAddMode := False;
+UsesRemoveMode := False;
+UsesUnit := '';
 StrictMode := False;
 EditPlanTarget := '';
 EditPlanSpecified := False;
@@ -10932,6 +14322,7 @@ CheckForward := False;
   InsertAfterTarget := '';
   FilterPattern := '';
   ReadFullMode := '';
+  ReadFullTarget := '';
   ReadFullLine := 0;
   AddInclude := False;
   AddBlock := False;
@@ -10949,6 +14340,10 @@ CheckForward := False;
   SetLength(ParsedUnits, 0);
 DeleteTarget := '';
 ReplaceTarget := '';
+ReplacementFilePath := '';
+StrictBlockReplace := False;
+StrictRangeReplace := False;
+BlockReplaceSelector := '';
 ReplaceText := '';
 InsertLoc := '';
 InsertText := '';
@@ -10970,6 +14365,7 @@ CallersTarget := '';
 OrphansMode := False;
 ShowRoutineTarget := '';
 LinesSliceSpec := '';
+LinesWithReport := False;
 SearchPattern := '';
 SearchInTarget := '';
 ScopeBlockIdx := -1;
@@ -10981,7 +14377,8 @@ GlobalLinesMode := False;
 GlobalLineMode := False;
 GlobalStmtsMode := False;
 LineToGSMode := False;
-DecodeGSLineMode := False;
+  DecodeGSLineMode := False;
+  GSLineFullMode := False;
 GlobalLinesSpec := '';
 GlobalLineNum := 0;
 EditGLineMode := False;
@@ -10989,6 +14386,10 @@ DeleteGLineMode := False;
 EditGLineNum := 0;
 SetLength(GStmts, 0);
 SetLength(DefineNames, 0);
+  SetLength(CondMarkFile, 0);
+  SetLength(ParsedIncludeFiles, 0);
+  SetLength(CondMarkLine, 0);
+  SetLength(CondMarkActive, 0);
 SetLength(GFile, 0);
 SetLength(GLine, 0);
 SetLength(GStmts, 0);
@@ -10997,6 +14398,7 @@ BlockEditMode := False;
 BlockEditTarget := '';
 BlockEditMatch := '';
   SuppressLineWarn := False;
+  LiteralReplaceText := False;
 BlockEditReplacement := '';
 FragmentEditMode := False;
 FragTarget := '';
@@ -11006,8 +14408,11 @@ GlobalEditMode := False;
 GlobalDeleteMode := False;
 StmtListMode := False;
 StmtListTarget := '';
-StmtEditMode := False;
-StmtEditTarget := '';
+  StmtEditMode := False;
+  StmtEditTarget := '';
+  LastEditTarget := '';
+  LastEditStart := 0;
+  LastEditEnd := 0;
 StmtEditIndex := 0;
 StmtEditAction := '';
 StmtEditText := '';
@@ -11015,6 +14420,7 @@ StmtEditText := '';
 EditFileIdx := -1;
 GiveBlockNum := 0;
 GiveBlockSpecified := False;
+EndOfOpts := False;
 BlockChunkSize := 128;
 BlockSizeSpecified := False;
 WidenBlockSteps := 0;
@@ -11027,6 +14433,7 @@ HideBlocks := False;
 I := 1;
 while I <= ParamCount do
 begin
+  if ParamStr(I) = '--' then Break;
   if (ParamStr(I) = '--before') and (I + 1 <= ParamCount) then
   begin
     BeforeTarget := ParamStr(I + 1);
@@ -11044,7 +14451,15 @@ I := 1;
 while I <= ParamCount do
 begin
 Param := ParamStr(I);
-if (Param = '-h') or (Param = '--help') or (Param = '-help') or (Param = '/help') or (Param = '-?') or (Param = '/?') then
+  CurCliCmd := CliCmdOf(Param);
+if Param = '--' then begin EndOfOpts := True; Inc(I); Continue; end;
+if EndOfOpts then
+begin
+  if TargetFile = '' then TargetFile := Param;
+  Inc(I);
+  Continue;
+end;
+if CurCliCmd = ccHelp then
 begin
 PrintHelp(Output);
 Halt(0);
@@ -11060,14 +14475,14 @@ SetLength(UnitPaths, Length(UnitPaths) + 1);
 UnitPaths[High(UnitPaths)] := Copy(Param, 4, MaxInt);
 UnitsMode := True;
 end
-else if Param = '--units' then
+else if CurCliCmd = ccUnits then
 UnitsMode := True
-else if (Copy(Param, 1, 8) = '/report:') or (Copy(Param, 1, 8) = '-report:') or
-        (Copy(Param, 1, 9) = '--report=') or (Copy(Param, 1, 8) = '-report=') or (Copy(Param, 1, 8) = '/report=') then
+else if (Copy(Param, 1, 8) = '-report:') or
+        (Copy(Param, 1, 9) = '--report=') or (Copy(Param, 1, 8) = '-report=') then
 begin
 if Copy(Param, 1, 9) = '--report=' then
   Spec := Copy(Param, 10, MaxInt)
-else if (Copy(Param, 1, 8) = '/report:') or (Copy(Param, 1, 8) = '-report:') then
+else if (Copy(Param, 1, 8) = '-report:') then
   Spec := Copy(Param, 9, MaxInt)
 else
   Spec := Copy(Param, 9, MaxInt);
@@ -11079,83 +14494,316 @@ PrintHelp(ErrOutput);
 Halt(1);
 end;
 end
-else if (Param = '-outline') or (Param = '/outline') or (Param = '--outline') then
+else if CurCliCmd = ccOutline then
   OutlineMode := True
-else if (Param = '-check') or (Param = '/check') or (Param = '--check') then
+else if CurCliCmd = ccCheck then
   CheckOnly := True
-else if (Param = '-orphans') or (Param = '/orphans') or (Param = '--orphans') then
+else if CurCliCmd = ccCheckProject then
+begin
+  CheckProjectMode := True;
+  if (I + 1 <= ParamCount) and (Length(ParamStr(I+1)) > 0) and
+     not (ParamStr(I+1)[1] in ['-', '/']) then
+  begin
+    Inc(I);
+    CheckProjectPath := ParamStr(I);
+  end;
+end
+else if CurCliCmd = ccBatch then
+begin
+  BatchMode := True;
+  if (I + 1 <= ParamCount) and (Length(ParamStr(I+1)) > 0) and
+     not (ParamStr(I+1)[1] in ['-', '/']) then
+  begin
+    Inc(I);
+    BatchPath := ParamStr(I);
+  end;
+end
+else if CurCliCmd = ccCompile then
+  CompileMode := True
+else if TryParseCliValueOpt(Param, '--compiler', I, CompilerOverride) then begin end
+else if CurCliCmd = ccRename then
+begin
+  RenameMode := True;
+  if (I + 1 <= ParamCount) and (Length(ParamStr(I+1)) > 0) and
+     not (ParamStr(I+1)[1] in ['-', '/']) then
+  begin
+    Inc(I);
+    RenameOld := ParamStr(I);
+  end;
+  if (I + 1 <= ParamCount) and (Length(ParamStr(I+1)) > 0) and
+     not (ParamStr(I+1)[1] in ['-', '/']) then
+  begin
+    Inc(I);
+    RenameNew := ParamStr(I);
+  end;
+end
+else if CurCliCmd = ccUsesAdd then
+begin
+  UsesAddMode := True;
+  if (I + 1 <= ParamCount) and (Length(ParamStr(I+1)) > 0) and
+     not (ParamStr(I+1)[1] in ['-', '/']) then
+  begin
+    Inc(I);
+    UsesUnit := ParamStr(I);
+  end;
+end
+else if CurCliCmd = ccUsesRemove then
+begin
+  UsesRemoveMode := True;
+  if (I + 1 <= ParamCount) and (Length(ParamStr(I+1)) > 0) and
+     not (ParamStr(I+1)[1] in ['-', '/']) then
+  begin
+    Inc(I);
+    UsesUnit := ParamStr(I);
+  end;
+end
+else if CurCliCmd = ccOrphans then
     OrphansMode := True
-else if Param = '--strict' then
+else if CurCliCmd = ccStrict then
   StrictMode := True
-else if (Param = '-version') or (Param = '/version') or (Param = '--version') then
+else if CurCliCmd = ccVersion then
 begin
   WriteLn(Output, 'fpctools ', FPCAUDIT_VERSION, ' (parser ', FPCAUDIT_PARSER_VERSION, ')');
   Halt(0);
 end
-else if (Param = '-schema-version') or (Param = '/schema-version') or (Param = '--schema-version') then
+else if CurCliCmd = ccSchemaVersion then
 begin
   WriteLn(Output, JSON_SCHEMA_VERSION);
   Halt(0);
 end
-else if (Param = '-edit-plan') or (Param = '/edit-plan') or (Param = '--edit-plan') then
+else if CurCliCmd = ccHelperTest then begin RunHelperSelfTest; Halt(0); end
+else if CurCliCmd = ccRead then
 begin
-  if I + 1 <= ParamCount then
+  { Streamlined read: -read <target> [--scope statement|block|line] [--full] }
+  StreamTarget := NextArgOrFail(I, 'Missing value for -read');
+  StreamScope := 'block';
+  while (I + 1 <= ParamCount) and (ParamStr(I + 1) <> '') and
+        (ParamStr(I + 1)[1] in ['-', '/']) do
   begin
     Inc(I);
-    EditPlanTarget := ParamStr(I);
-    EditPlanSpecified := True;
+    Opt := LowerCase(ParamStr(I));
+    if (Opt = '--scope') or (Opt = '-scope') then
+    begin
+      StreamScope := LowerCase(NextArgOrFail(I, 'Missing value for --scope'));
+    end
+    else if (Opt = '--full') or (Opt = '-full') then
+      GSLineFullMode := True
+    else
+    begin
+      Dec(I);
+      Break;
+    end;
+  end;
+  if StreamScope = 'statement' then
+  begin
+    if GSLineFullMode then
+    begin
+      GSPathArg := StreamTarget;
+      GlobalStmtsMode := True;
+    end
+    else
+    begin
+      StmtListTarget := StreamTarget;
+      StmtListMode := True;
+    end;
+  end
+  else if StreamScope = 'line' then
+  begin
+    ReadFullMode := 'line';
+    ReadFullTarget := StreamTarget;
+    ReadFullLine := StrToIntDef(StreamTarget, 0);
   end
   else
   begin
-    WriteLn(ErrOutput, 'Missing value for --edit-plan');
-    Halt(1);
-  end;
-end
-else if (Param = '-edit-block') or (Param = '/edit-block') or (Param = '--edit-block') then
-begin
-  if I + 1 <= ParamCount then
-  begin
-    Inc(I);
-    BlockEditTarget := ParamStr(I);
-    BlockEditMode := True;
-  end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing value for -edit-block');
-    Halt(1);
-  end;
-end
-else if (Param = '-edit-global') or (Param = '/edit-global') or (Param = '--edit-global') then
-GlobalEditMode := True
-else if (Param = '-delete-global') or (Param = '/delete-global') or (Param = '--delete-global') then
-GlobalDeleteMode := True
-else if (Param = '-get-block') or (Param = '/get-block') or (Param = '--get-block') then
-begin
-  if I + 1 <= ParamCount then
-  begin
-    Inc(I);
-    GetBlockTarget := ParamStr(I);
+    GetBlockTarget := StreamTarget;
     GetBlockMode := True;
+  end;
+end
+else if CurCliCmd = ccEdit then
+begin
+  { Streamlined edit: -edit <target> [--action replace|delete|insert-before|insert-after]
+    [--scope statement|block|line] [--with <text> | --file <path>] }
+  StreamTarget := NextArgOrFail(I, 'Missing value for -edit');
+  StreamAction := 'replace';
+  StreamScope := 'auto';
+  StreamWith := '';
+  StreamFile := '';
+  StreamMatch := '';
+  while (I + 1 <= ParamCount) and (ParamStr(I + 1) <> '') and
+        (ParamStr(I + 1)[1] in ['-', '/']) do
+  begin
+    Inc(I);
+    Opt := LowerCase(ParamStr(I));
+    if (Opt = '--action') or (Opt = '-action') then
+    begin
+      StreamAction := LowerCase(NextArgOrFail(I, 'Missing value for --action'));
+    end
+    else if (Opt = '--scope') or (Opt = '-scope') then
+    begin
+      StreamScope := LowerCase(NextArgOrFail(I, 'Missing value for --scope'));
+    end
+    else if (Opt = '--with') or (Opt = '-with') then
+    begin
+      StreamWith := NextArgOrFail(I, 'Missing value for --with');
+    end
+    else if (Opt = '--file') or (Opt = '-file') then
+    begin
+      StreamFile := NextArgOrFail(I, 'Missing value for --file');
+    end
+    else if (Opt = '--match') or (Opt = '-match') then
+    begin
+      StreamMatch := NextArgOrFail(I, 'Missing value for --match');
+    end
+    else
+    begin
+      Dec(I);
+      Break;
+    end;
+  end;
+  if StreamFile <> '' then
+  begin
+    if not FileExists(StreamFile) then ErrHalt('File not found: ' + StreamFile);
+    if not ReadEntireFile(StreamFile, StreamWith) then
+      ErrHalt('Cannot read replacement file: ' + StreamFile);
+  end;
+  if StreamScope = 'file' then
+  begin
+    { Whole-file operations via sentinels resolved by ResolveTargetToLines. }
+    if StreamAction = 'insert-before' then
+    begin
+      InsertBeforeTarget := '$FILESTART';
+      InsertText := StreamWith;
+      DoInsert := True;
+    end
+    else if StreamAction = 'insert-after' then
+    begin
+      InsertAfterTarget := '$FILEEND';
+      InsertText := StreamWith;
+      DoInsert := True;
+    end
+    else if StreamAction = 'delete' then
+    begin
+      DeleteTarget := '$FILEALL';
+      DoDelete := True;
+    end
+    else
+    begin
+      ReplaceTarget := '$FILEALL';
+      ReplaceText := StreamWith;
+      DoReplace := True;
+    end;
+  end
+  else if StreamAction = 'delete' then
+  begin
+    DeleteTarget := StreamTarget;
+    DoDelete := True;
+  end
+  else if StreamAction = 'insert-before' then
+  begin
+    InsertBeforeTarget := StreamTarget;
+    InsertText := StreamWith;
+    DoInsert := True;
+  end
+  else if StreamAction = 'insert-after' then
+  begin
+    InsertAfterTarget := StreamTarget;
+    InsertText := StreamWith;
+    DoInsert := True;
+  end
+  else if (StreamScope = 'statement') or
+          ((StreamScope = 'auto') and (Pos('.', StreamTarget) > 0)) then
+  begin
+    StmtEditTarget := StreamTarget;
+    StmtEditText := StreamWith;
+    StmtEditAction := 'replace';
+    StmtEditMode := True;
   end
   else
   begin
-    WriteLn(ErrOutput, 'Missing value for -get-block');
-    Halt(1);
+    BlockEditTarget := StreamTarget;
+    BlockEditReplacement := StreamWith;
+    BlockEditMatch := StreamMatch;
+    BlockEditMode := True;
   end;
 end
-else if (Param = '-stmts') or (Param = '/stmts') or (Param = '--stmts') or (Param = '-list-stmts') or (Param = '--list-stmts') then
+else if CurCliCmd = ccEditPlan then
+begin
+  EditPlanTarget := NextArgOrFail(I, 'Missing value for --edit-plan');
+  EditPlanSpecified := True;
+end
+else if CurCliCmd = ccEditBlock then
+begin
+  BlockEditTarget := NextArgOrFail(I, 'Missing value for -edit-block');
+  BlockEditMode := True;
+end
+else if CurCliCmd = ccEditGlobal then
+GlobalEditMode := True
+else if CurCliCmd = ccDeleteGlobal then
+GlobalDeleteMode := True
+else if CurCliCmd = ccGetBlock then
+begin
+  GetBlockTarget := NextArgOrFail(I, 'Missing value for -get-block');
+  GetBlockMode := True;
+end
+else if CurCliCmd = ccVerifyScope then
+begin
+  VerifyScopeMode := True;
+  if (I + 1 <= ParamCount) and (ParamStr(I + 1) <> '') and (ParamStr(I + 1)[1] <> '-') then begin Inc(I); VerifyScopeTarget := ParamStr(I); end;
+end
+else if CurCliCmd = ccStmts then
+begin
+  StmtListTarget := NextArgOrFail(I, 'Missing value for -stmts');
+  StmtListMode := True;
+end
+else if CurCliCmd = ccJournal then
 begin
   if I + 1 <= ParamCount then
   begin
     Inc(I);
-    StmtListTarget := ParamStr(I);
-    StmtListMode := True;
+    JournalCmd := LowerCase(ParamStr(I));
+    if (JournalCmd = 'show') or (JournalCmd = 'export') or (JournalCmd = 'trim') then
+      if I + 1 <= ParamCount then
+  ScanJournalIntArg(I);
+    if (JournalCmd = 'block') and (I + 1 <= ParamCount) then
+    begin
+      Inc(I);
+      JournalBlockQuery := ParamStr(I);
+    end;
   end
-  else begin WriteLn(ErrOutput, 'Missing value for -stmts'); Halt(1); end;
+  else
+    JournalCmd := 'list';
 end
-else if IsCmd(Param, 'stmt-replace') then
+else if CurCliCmd = ccRestore then
 begin
-  if (I + 2 <= ParamCount) and IsGSPrefix(ParamStr(I + 1)) then
+  RestoreMode := True;
+  ScanJournalIntArg(I);
+end
+else if CurCliCmd = ccUndoEntry then
+begin
+  UndoEntryMode := True;
+  ScanJournalIntArg(I);
+end
+else if CurCliCmd = ccRewind then
+begin
+  RewindMode := True;
+  ScanJournalIntArg(I);
+end
+else if CurCliCmd = ccReplay then
+begin
+  ReplayMode := True;
+  ScanJournalIntArg(I);
+end
+else if CurCliCmd = ccStmtReplace then
+  if (I + 3 <= ParamCount) and (ParamStr(I + 2) = '--file') then
+  begin
+    Inc(I); StmtEditTarget := ParamStr(I);
+    Inc(I, 2); ReplacementFilePath := ParamStr(I);
+    StmtEditText := '';
+    StmtEditAction := 'replace'; StmtEditMode := True;
+  end
+  else
+begin
+  if (I + 2 <= ParamCount) and (IsSemanticEditTarget(ParamStr(I + 1)) and not LooksLikeExplicitStmtIndex(I)) then
   begin
     Inc(I); StmtEditTarget := ParamStr(I);
     StmtEditIndex := 0;
@@ -11169,11 +14817,11 @@ begin
     Inc(I); StmtEditText := ParamStr(I);
     StmtEditAction := 'replace'; StmtEditMode := True;
   end
-  else begin WriteLn(ErrOutput, 'Usage: -stmt-replace <block> <index> <text> | -stmt-replace GS<n> <text>'); Halt(1); end;
+  else begin ErrHalt('Usage: -replace-statement <semantic path|GS#> [<idx>] <text> [--file <path>]'); end;
 end
-else if IsCmd(Param, 'stmt-delete') then
+else if CurCliCmd = ccStmtDelete then
 begin
-  if (I + 1 <= ParamCount) and IsGSPrefix(ParamStr(I + 1)) then
+  if (I + 1 <= ParamCount) and (IsSemanticEditTarget(ParamStr(I + 1)) and not LooksLikeExplicitStmtIndex(I)) then
   begin
     Inc(I); StmtEditTarget := ParamStr(I);
     StmtEditIndex := 0;
@@ -11185,11 +14833,25 @@ begin
     Inc(I); StmtEditIndex := StrToIntDef(ParamStr(I), 0);
     StmtEditText := ''; StmtEditAction := 'delete'; StmtEditMode := True;
   end
-  else begin WriteLn(ErrOutput, 'Usage: -stmt-delete <block> <index> | -stmt-delete GS<n>'); Halt(1); end;
+  else begin WriteLn(ErrOutput, 'Usage: -stmt-delete <semantic path|GS#> [<idx>] | -stmt-delete <block> <index>'); Halt(1) end
 end
-else if IsCmd(Param, 'stmt-insert-before') then
+else if CurCliCmd = ccStrays then
 begin
-  if (I + 2 <= ParamCount) and IsGSPrefix(ParamStr(I + 1)) then
+  StrayListMode := True;
+  if (I + 1 <= ParamCount) and IsStrayKindToken(ParamStr(I + 1)) then
+  begin Inc(I); StrayKinds := LowerCase(ParamStr(I)); end
+  else StrayKinds := 'empty,dup';
+end
+else if CurCliCmd = ccDeleteStray then
+begin
+  StrayDeleteMode := True;
+  if (I + 1 <= ParamCount) and IsStrayKindToken(ParamStr(I + 1)) then
+  begin Inc(I); StrayKinds := LowerCase(ParamStr(I)); end
+  else StrayKinds := 'empty,dup';
+end
+else if CurCliCmd = ccStmtInsertBefore then
+begin
+  if (I + 2 <= ParamCount) and (IsSemanticEditTarget(ParamStr(I + 1)) and not LooksLikeExplicitStmtIndex(I)) then
   begin
     Inc(I); StmtEditTarget := ParamStr(I);
     StmtEditIndex := 0;
@@ -11203,11 +14865,11 @@ begin
     Inc(I); StmtEditText := ParamStr(I);
     StmtEditAction := 'insert-before'; StmtEditMode := True;
   end
-  else begin WriteLn(ErrOutput, 'Usage: -stmt-insert-before <block> <index> <text> | -stmt-insert-before GS<n> <text>'); Halt(1); end;
+  else begin ErrHalt('Usage: -stmt-insert-before <semantic path|GS#> [<idx>] <text> | -stmt-insert-before <block> <index> <text>'); end;
 end
-else if IsCmd(Param, 'stmt-insert-after') then
+else if CurCliCmd = ccStmtInsertAfter then
 begin
-  if (I + 2 <= ParamCount) and IsGSPrefix(ParamStr(I + 1)) then
+  if (I + 2 <= ParamCount) and (IsSemanticEditTarget(ParamStr(I + 1)) and not LooksLikeExplicitStmtIndex(I)) then
   begin
     Inc(I); StmtEditTarget := ParamStr(I);
     StmtEditIndex := 0;
@@ -11221,231 +14883,109 @@ begin
     Inc(I); StmtEditText := ParamStr(I);
     StmtEditAction := 'insert-after'; StmtEditMode := True;
   end
-  else begin WriteLn(ErrOutput, 'Usage: -stmt-insert-after <block> <index> <text> | -stmt-insert-after GS<n> <text>'); Halt(1); end;
+  else begin ErrHalt('Usage: -stmt-insert-after <semantic path|GS#> [<idx>] <text> | -stmt-insert-after <block> <index> <text>'); end;
 end
-else if Param = '--diff' then
+else if CurCliCmd = ccDiff then
 
 begin
   DiffMode := True;
 end
-else if (Param = '-fix-forward') or (Param = '/fix-forward') or (Param = '--fix-forward') then
+else if CurCliCmd = ccFixForward then
   FixForward := True
-else if Param = '--add-forward' then
+else if CurCliCmd = ccAddForward then
   AddForward := True
-else if (Param = '-fix-all') or (Param = '/fix-all') or (Param = '--fix-all') then
+else if CurCliCmd = ccFixAll then
   FixAll := True
-else if Param = '--dry-run' then
+else if CurCliCmd = ccDryRun then
   DryRunMode := True
 else if (Param = '--before') or (Param = '--after') then
 begin
   { already pre-scanned; skip the target value too }
   if I + 1 <= ParamCount then Inc(I);
 end
-else if (Param = '-filter') or (Param = '/filter') or (Param = '--filter') then
+else if CurCliCmd = ccFilter then
 begin
-  if I + 1 <= ParamCount then
-  begin
-    Inc(I);
-    FilterPattern := ParamStr(I);
-  end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing value for --filter');
-    Halt(1);
-  end;
+  FilterPattern := NextArgOrFail(I, 'Missing value for --filter');
 end
-else if (Param = '-read-full') or (Param = '/read-full') or (Param = '--read-full') then
+else if CurCliCmd = ccReadFull then
 begin
   if I + 2 <= ParamCount then
   begin
     Inc(I);
     ReadFullMode := LowerCase(ParamStr(I));
     Inc(I);
-    ReadFullLine := StrToIntDef(ParamStr(I), 0);
+    ReadFullTarget := Trim(ParamStr(I));
+    ReadFullLine := StrToIntDef(ReadFullTarget, 0);
   end
   else
-  begin
-    WriteLn(ErrOutput, 'Usage: -read-full <statement|block|line> <line>');
-    Halt(1);
-  end;
+  ErrHalt('Usage: -read-full <statement|block|line> <line|GS#|GS path>');
 end
-else if Param = '--add-include' then
+else if CurCliCmd = ccAddInclude then
   AddInclude := True
-else if Param = '--add-block' then
+else if CurCliCmd = ccAddBlock then
   AddBlock := True
-else if Param = '--output-raw' then
+else if CurCliCmd = ccOutputRaw then
   OutputRawMode := True
-else if Param = '--before' then
+else if CurCliCmd = ccBeforeValue then
 begin
-  if I + 1 <= ParamCount then
-  begin
-    Inc(I);
-    BeforeTarget := ParamStr(I);
-  end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing value for --before');
-    Halt(1);
-  end;
+  BeforeTarget := NextArgOrFail(I, 'Missing value for --before');
 end
-else if Param = '--after' then
+else if CurCliCmd = ccAfterValue then
 begin
-  if I + 1 <= ParamCount then
-  begin
-    Inc(I);
-    AfterTarget := ParamStr(I);
-  end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing value for --after');
-    Halt(1);
-  end;
+  AfterTarget := NextArgOrFail(I, 'Missing value for --after');
 end
-else if (Param = '-insert-before') or (Param = '/insert-before') or (Param = '--insert-before') then
+else if CurCliCmd = ccInsertBefore then
 begin
-  if I + 2 <= ParamCount then
-  begin
-    Inc(I);
-    InsertBeforeTarget := ParamStr(I);
-    Inc(I);
-    InsertText := ParamStr(I);
-    DoInsert := True;
-  end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing values for --insert-before');
-    Halt(1);
-  end;
+  TakeTwoArgs(I, InsertBeforeTarget, InsertText, 'Missing values for --insert-before');
+  DoInsert := True;
 end
-else if (Param = '-insert-after') or (Param = '/insert-after') or (Param = '--insert-after') then
+else if CurCliCmd = ccInsertAfter then
 begin
-  if I + 2 <= ParamCount then
-  begin
-    Inc(I);
-    InsertAfterTarget := ParamStr(I);
-    Inc(I);
-    InsertText := ParamStr(I);
-    DoInsert := True;
-  end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing values for --insert-after');
-    Halt(1);
-  end;
+  TakeTwoArgs(I, InsertAfterTarget, InsertText, 'Missing values for --insert-after');
+  DoInsert := True;
 end
-else if (Param = '-insert-file') or (Param = '/insert-file') or (Param = '--insert-file') then
+else if CurCliCmd = ccInsertFile then
 begin
   if (BeforeTarget <> '') or (AfterTarget <> '') then
   begin
     { syntax: --insert-file --before <t> <path>  -- skip modifier and value }
     if (ParamStr(I + 1) = '--before') or (ParamStr(I + 1) = '--after') then
       Inc(I, 2);
-    if I + 1 <= ParamCount then
-    begin
-      Inc(I);
-      InsertFilePath := ParamStr(I);
-      if BeforeTarget <> '' then InsertFileBeforeTarget := BeforeTarget;
-      if AfterTarget <> '' then InsertFileAfterTarget := AfterTarget;
-      DoInsert := True;
-    end
-    else
-    begin
-      WriteLn(ErrOutput, 'Missing value for --insert-file');
-      Halt(1);
-    end;
-  end
-  else if I + 2 <= ParamCount then
-  begin
-    Inc(I);
-    InsertFileBeforeTarget := ParamStr(I);
-    Inc(I);
-    InsertFilePath := ParamStr(I);
-    DoInsert := True;
+  InsertFilePath := NextArgOrFail(I, 'Missing value for --insert-file');
+  if BeforeTarget <> '' then InsertFileBeforeTarget := BeforeTarget;
+  if AfterTarget <> '' then InsertFileAfterTarget := AfterTarget;
+  DoInsert := True;
   end
   else
   begin
-    WriteLn(ErrOutput, 'Missing values for --insert-file');
-    Halt(1);
-  end;
-end
-else if (Param = '-insert-file-before') or (Param = '/insert-file-before') or (Param = '--insert-file-before') then
-begin
-  if I + 2 <= ParamCount then
-  begin
-    Inc(I);
-    InsertFileBeforeTarget := ParamStr(I);
-    Inc(I);
-    InsertFilePath := ParamStr(I);
+    TakeTwoArgs(I, InsertFileBeforeTarget, InsertFilePath, 'Missing values for --insert-file');
     DoInsert := True;
   end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing values for --insert-file-before');
-    Halt(1);
-  end;
 end
-else if (Param = '-insert-file-after') or (Param = '/insert-file-after') or (Param = '--insert-file-after') then
+else if CurCliCmd = ccInsertFileBefore then
 begin
-  if I + 2 <= ParamCount then
-  begin
-    Inc(I);
-    InsertFileAfterTarget := ParamStr(I);
-    Inc(I);
-    InsertFilePath := ParamStr(I);
-    DoInsert := True;
-  end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing values for --insert-file-after');
-    Halt(1);
-  end;
+  TakeTwoArgs(I, InsertFileBeforeTarget, InsertFilePath, 'Missing values for --insert-file-before');
+  DoInsert := True;
 end
-else if (Param = '-replace-file') or (Param = '/replace-file') or (Param = '--replace-file') then
+else if CurCliCmd = ccInsertFileAfter then
 begin
-  if I + 2 <= ParamCount then
+  TakeTwoArgs(I, InsertFileAfterTarget, InsertFilePath, 'Missing values for --insert-file-after');
+  DoInsert := True;
+end
+else if CurCliCmd = ccReplaceFile then
+begin
+  TakeTwoArgs(I, ReplaceTarget, InsertFilePath, 'Missing values for --replace-file');
+  DoReplace := True;
+end
+else if CurCliCmd = ccReplaceBlock then
+  if (I + 3 <= ParamCount) and (ParamStr(I + 2) = '--file') then
   begin
-    Inc(I);
-    ReplaceTarget := ParamStr(I);
-    Inc(I);
-    InsertFilePath := ParamStr(I);
+    Inc(I); ReplaceTarget := ParamStr(I);
+    Inc(I, 2); ReplacementFilePath := ParamStr(I);
+    StrictBlockReplace := True;
     DoReplace := True;
   end
   else
-  begin
-    WriteLn(ErrOutput, 'Missing values for --replace-file');
-    Halt(1);
-  end;
-end
-else if (Param = '-check-forward') or (Param = '/check-forward') or (Param = '--check-forward') then
-  CheckForward := True
-else if (Param = '--lazarus') or (Param = '-Fl') then
-begin
-  if I + 1 <= ParamCount then
-  begin
-    Inc(I);
-    LazarusProject := ParamStr(I);
-  end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing value for --lazarus');
-    Halt(1);
-  end;
-end
-else if (Param = '-delete') or (Param = '/delete') or (Param = '--delete') then
-begin
-  if I + 1 <= ParamCount then
-  begin
-    Inc(I);
-    DeleteTarget := ParamStr(I);
-    DoDelete := True;
-  end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing value for --delete');
-    Halt(1);
-  end;
-end
-else if (Param = '-replace') or (Param = '/replace') or (Param = '--replace') then
 begin
   if I + 2 <= ParamCount then
   begin
@@ -11453,21 +14993,63 @@ begin
     ReplaceTarget := ParamStr(I);
     Inc(I);
     ReplaceText := ParamStr(I);
-    if LooksLikePascalFilePath(ReplaceText) then
-    begin
-      WriteLn(ErrOutput, 'A file path was supplied as replacement text. Use -replace-file <target> <path> instead.');
-      Halt(1);
-    end;
+    if (Pos('.', ReplaceTarget) > 0) and (Copy(ReplaceTarget, 1, 1) <> '#') then
+    ErrHalt('A statement path was supplied to -replace-block. Use -replace-statement for one statement, or a #id for a whole block.');
+    if StrToIntDef(ReplaceTarget, -1) >= 0 then
+    ErrHalt('A line number was supplied to -replace-block. Use -replace-range <start-end> for a line range.');
+    StrictBlockReplace := True;
     DoReplace := True;
   end
   else
-  begin
-    WriteLn(ErrOutput, 'Missing values for --replace');
-    Halt(1);
-  end;
+  ErrHalt('Usage: -replace-block <#id|symbol> <text> [--file <path>] [--implementation|--interface]');
 end
-else if (Param = '-replace-fragment') or (Param = '/replace-fragment') or
-        (Param = '--replace-fragment') then
+else if CurCliCmd = ccReplaceRange then
+  if (I + 3 <= ParamCount) and (ParamStr(I + 2) = '--file') then
+  begin
+    Inc(I); ReplaceTarget := ParamStr(I);
+    Inc(I, 2); ReplacementFilePath := ParamStr(I);
+    StrictRangeReplace := True;
+    DoReplace := True;
+  end
+  else
+begin
+  if I + 2 <= ParamCount then
+  begin
+    Inc(I);
+    ReplaceTarget := ParamStr(I);
+    Inc(I);
+    ReplaceText := ParamStr(I);
+    if (Pos('-', ReplaceTarget) = 0) or
+       (StrToIntDef(Copy(ReplaceTarget, 1, Pos('-', ReplaceTarget) - 1), 0) <= 0) or
+       (StrToIntDef(Copy(ReplaceTarget, Pos('-', ReplaceTarget) + 1, MaxInt), 0) <= 0) then
+    begin
+      ErrHalt('Invalid range for -replace-range: "' + ReplaceTarget + '". Expected <start-end>.');
+    end;
+    StrictRangeReplace := True;
+    DoReplace := True;
+  end
+  else
+  ErrHalt('Usage: -replace-range <start-end> <text> [--file <path>]');
+end
+else if CurCliCmd = ccCheckForward then
+  CheckForward := True
+else if CurCliCmd = ccLazarus then
+begin
+  LazarusProject := NextArgOrFail(I, 'Missing value for --lazarus');
+end
+else if CurCliCmd = ccDelete then
+begin
+  DeleteTarget := NextArgOrFail(I, 'Missing value for --delete');
+  DoDelete := True;
+end
+else if CurCliCmd = ccReplace then
+begin
+  TakeTwoArgs(I, ReplaceTarget, ReplaceText, 'Missing values for --replace');
+  if LooksLikePascalFilePath(ReplaceText) then
+    ErrHalt('A file path was supplied as replacement text. Use -replace-file <target> <path> instead.');
+  DoReplace := True;
+end
+else if CurCliCmd = ccReplaceFragment then
 begin
   if I + 3 <= ParamCount then
   begin
@@ -11477,12 +15059,9 @@ begin
     FragmentEditMode := True;
   end
   else
-  begin
-    WriteLn(ErrOutput, 'Usage: -replace-fragment <block> <fragment> <text>');
-    Halt(1);
-  end;
+  ErrHalt('Usage: -replace-fragment <block> <fragment> <text>');
 end
-else if (Param = '-insert') or (Param = '/insert') or (Param = '--insert') then
+else if CurCliCmd = ccInsert then
 begin
   if (BeforeTarget <> '') or (AfterTarget <> '') then
   begin
@@ -11494,19 +15073,13 @@ begin
       Inc(I);
       InsertText := ParamStr(I);
     if LooksLikePascalFilePath(InsertText) then
-    begin
-      WriteLn(ErrOutput, 'A file path was supplied as inline text. Use -insert-file <target> <path> instead.');
-      Halt(1);
-    end;
+    ErrHalt('A file path was supplied as inline text. Use -insert-file <target> <path> instead.');
       if BeforeTarget <> '' then InsertBeforeTarget := BeforeTarget;
       if AfterTarget <> '' then InsertAfterTarget := AfterTarget;
       DoInsert := True;
     end
     else
-    begin
-      WriteLn(ErrOutput, 'Missing value for --insert');
-      Halt(1);
-    end;
+    ErrHalt('Missing value for --insert');
   end
   else if I + 2 <= ParamCount then
   begin
@@ -11515,48 +15088,53 @@ begin
     Inc(I);
     InsertText := ParamStr(I);
     if LooksLikePascalFilePath(InsertText) then
-    begin
-      WriteLn(ErrOutput, 'A file path was supplied as inline text. Use -insert-file <target> <path> instead.');
-      Halt(1);
-    end;
+    ErrHalt('A file path was supplied as inline text. Use -insert-file <target> <path> instead.');
     DoInsert := True;
   end
   else
-  begin
-    WriteLn(ErrOutput, 'Missing values for --insert');
-    Halt(1);
-  end;
+  ErrHalt('Missing values for --insert');
 end
-else if Param = '--verify' then
-  VerifyMode := True
-else if (Param = '--outinsert') or (Param = '-outinsert') then
+else if TryParseCliValueOpt(Param, '--config', I, ExplicitConfig) then begin end
+else if CurCliCmd = ccNoUndo then NoUndo := True
+else if CurCliCmd = ccUndo then UndoMode := True
+else if CurCliCmd = ccRollback then
 begin
-  if I + 1 <= ParamCount then
-  begin
-    Inc(I);
-    OutFile := ParamStr(I);
-  end
-  else
-  begin
-    WriteLn(ErrOutput, 'Missing value for --outinsert');
-    Halt(1);
-  end;
+  RollbackMode := True;
+  UndoMode := True;
 end
-else if Param = '--format:sarif' then
+else if TryParseCliValueOpt(Param, '--note', I, OptVal) then JournalNote := OptVal
+else if Param = '--file' then
+begin
+  ReplacementFilePath := NextArgOrFail(I, 'Missing value for --file');
+  InsertFilePath := ParamStr(I);
+end
+else if (Param = '--implementation') or (Param = '--interface') then
+  BlockReplaceSelector := Copy(Param, 3, MaxInt)
+else if CurCliCmd = ccForce then ForceJournal := True
+else if (Param = '--literal') or (Param = '--no-escapes') then LiteralReplaceText := True
+else if CurCliCmd = ccRawLine then ForceRawLine := True
+else if CurCliCmd = ccUseGsNumber then ForceGSNumber := True
+else if TryParseCliValueOpt(Param, '--with-file', I, VerifyScopeFile) then begin end
+else if CurCliCmd = ccVerify then
+  VerifyMode := True
+else if CurCliCmd = ccOutInsert then
+begin
+  OutFile := NextArgOrFail(I, 'Missing value for --outinsert');
+end
+else if CurCliCmd = ccFormatSarif then
 SarifMode := True
 else if (Param = '--format:json') or (Param = '--json') then
 JsonMode := True
-else if Param = '--no-cache' then
+else if CurCliCmd = ccNoCache then
 NoCacheMode := True
-else if Param = '--fix-indent' then
+else if CurCliCmd = ccFixIndent then
   begin FixIndentMode := True; NoCacheMode := True; end
 
 else if TryParseCliValueOpt(Param, '--indent-size', I, OptVal) then
   IndentSize := MaxIntVal(1, StrToIntDef(Trim(OptVal), 2))
-else if Param = '--clear-cache' then
+else if CurCliCmd = ccClearCache then
 ClearCacheMode := True
-else if (Param = '-block-tree') or (Param = '/block-tree') or (Param = '--block-tree') or
-        (Param = '-logic-tree') or (Param = '/logic-tree') or (Param = '--logic-tree') then
+else if CurCliCmd = ccBlockTree then
 begin
 if not ReportFilterSet then
 begin
@@ -11565,35 +15143,35 @@ ReportFilterSet := True;
 end;
 ReportOpts.ShowBlockTree := True;
 end
-else if Param = '--no-vars' then
+else if CurCliCmd = ccNoVars then
 begin
 HideVars := True;
 ReportOpts.ShowVars := False;
 end
-else if (Param = '--no-funcs') or (Param = '--no-routines') then
+else if CurCliCmd = ccNoFuncs then
 begin
 HideFuncs := True;
 ReportOpts.ShowRoutines := False;
 end
-else if Param = '--no-blocks' then
+else if CurCliCmd = ccNoBlocks then
 HideBlocks := True
-else if Param = '--no-assigns' then
+else if CurCliCmd = ccNoAssigns then
 ReportOpts.ShowAssigns := False
-else if Param = '--no-calls' then
+else if CurCliCmd = ccNoCalls then
 ReportOpts.ShowCalls := False
-else if Param = '--no-types' then
+else if CurCliCmd = ccNoTypes then
 ReportOpts.ShowTypes := False
-else if Param = '--no-globals' then
+else if CurCliCmd = ccNoGlobals then
 ReportOpts.ShowGlobals := False
-else if Param = '--no-forwards' then
+else if CurCliCmd = ccNoForwards then
 ReportOpts.ShowForwards := False
-else if Param = '--no-files' then
+else if CurCliCmd = ccNoFiles then
 ReportOpts.ShowFiles := False
-else if Param = '--no-tree' then
+else if CurCliCmd = ccNoTree then
 ReportOpts.ShowTree := False
-else if Param = '--no-block-tree' then
+else if CurCliCmd = ccNoBlockTree then
 ReportOpts.ShowBlockTree := False
-else if Param = '--no-diag' then
+else if CurCliCmd = ccNoDiag then
 ReportOpts.ShowDiag := False
 else if TryParseCliValueOpt(Param, '--max-depth', I, OptVal) then
 MaxTreeDepth := StrToIntDef(Trim(OptVal), -1)
@@ -11601,24 +15179,25 @@ else if TryParseCliValueOpt(Param, '--find', I, FindPattern) then begin end
 else if TryParseCliValueOpt(Param, '--callers', I, CallersTarget) then begin end
 else if TryParseCliValueOpt(Param, '--show', I, ShowRoutineTarget) then begin end
 else if TryParseCliValueOpt(Param, '--lines', I, LinesSliceSpec) then begin end
+else if CurCliCmd = ccWithReport then LinesWithReport := True
 else if TryParseCliValueOpt(Param, '--search', I, SearchPattern) then begin end
 else if TryParseCliValueOpt(Param, '--in', I, SearchInTarget) then begin end
 else if TryParseCliValueOpt(Param, '--match', I, BlockEditMatch) then begin end
 else if TryParseCliValueOpt(Param, '--with', I, BlockEditReplacement) then begin end
-else if Param = '--with-origin' then GetBlockWithOrigin := True
-else if Param = '--standalone' then GetBlockStandalone := True
+else if CurCliCmd = ccWithOrigin then GetBlockWithOrigin := True
+else if CurCliCmd = ccStandalone then GetBlockStandalone := True
 else if TryParseCliValueOpt(Param, '--glines', I, GlobalLinesSpec) then
 begin
   GlobalLinesMode := True;
-  WriteLn(ErrOutput, 'DEPRECATED: -glines/-gline are physical line views; prefer -gsline for per-statement resolution. Convert a compiler line number with -gline-to-gsline <n>.');
+  WriteLn(ErrOutput, TAG_DEPRECATED + '-glines/-gline are physical line views; prefer -gsline for per-statement resolution. Convert a compiler line number with -gline-to-gsline <n>.');
 
 end
 else if TryParseCliValueOpt(Param, '--gslines', I, OptVal) then
 begin
-  GlobalLinesSpec := Trim(OptVal);
+  GlobalLinesSpec := NormalizeGSRangeSpec(OptVal);
   GlobalStmtsMode := True;
 end
-else if (Param = '--gsline') or (Param = '-gsline') or (Param = '/gsline') then
+else if CurCliCmd = ccGsLine then
 begin
   GlobalStmtsMode := True;
   { A selector is a following token that is neither a flag nor a source file. }
@@ -11629,18 +15208,21 @@ begin
   begin
     Inc(I);
     OptVal := ParamStr(I);
-    if Pos('-', OptVal) > 0 then
-      GlobalLinesSpec := Trim(OptVal)
+    if (Pos('-', OptVal) > 0) or (Pos(',', OptVal) > 0) or IsGSPrefix(OptVal) or
+       TryStrToInt(OptVal, GlobalLineNum) then
+      GlobalLinesSpec := NormalizeGSRangeSpec(OptVal)
     else
     begin
       GSPathArg := Trim(OptVal);
-      GlobalLineNum := StrToIntDef(Trim(OptVal), 0);
+      GlobalLineNum := StrToIntDef(StripGSPrefix(OptVal), 0);
       GlobalLineMode := True;
     end;
   end
   else
     GlobalLinesSpec := '1-2147483647';
 end
+else if CurCliCmd = ccFull then
+  GSLineFullMode := True
 else if TryParseCliValueOpt(Param, '--gline-to-gsline', I, OptVal) or
         TryParseCliValueOpt(Param, '--gline2gs', I, OptVal) then
 begin
@@ -11658,21 +15240,21 @@ else if TryParseCliValueOpt(Param, '--gline', I, OptVal) then
 begin
   GlobalLineNum := StrToIntDef(Trim(OptVal), 0);
   GlobalLineMode := True;
-  WriteLn(ErrOutput, 'DEPRECATED: -glines/-gline are physical line views; prefer -gsline for per-statement resolution. Convert a compiler line number with -gline-to-gsline <n>.');
+  WriteLn(ErrOutput, TAG_DEPRECATED + '-glines/-gline are physical line views; prefer -gsline for per-statement resolution. Convert a compiler line number with -gline-to-gsline <n>.');
 
 end
 else if TryParseCliValueOpt(Param, '--edit-gline', I, OptVal) then
 begin
   EditGLineNum := StrToIntDef(Trim(OptVal), 0);
   EditGLineMode := True;
-  WriteLn(ErrOutput, 'DEPRECATED: line-number edits shift after every write; use -gsline <path> and -stmt-replace <path> ... . Convert a compiler line number with -gline-to-gsline <n>.');
+  WriteLn(ErrOutput, TAG_DEPRECATED + 'line-number edits shift after every write; use -gsline <path> and -stmt-replace <path> ... . Convert a compiler line number with -gline-to-gsline <n>.');
 
 end
 else if TryParseCliValueOpt(Param, '--delete-gline', I, OptVal) then
 begin
   EditGLineNum := StrToIntDef(Trim(OptVal), 0);
   DeleteGLineMode := True;
-  WriteLn(ErrOutput, 'DEPRECATED: line-number edits shift after every write; use -gsline <path> and -stmt-replace <path> ... . Convert a compiler line number with -gline-to-gsline <n>.');
+  WriteLn(ErrOutput, TAG_DEPRECATED + 'line-number edits shift after every write; use -gsline <path> and -stmt-replace <path> ... . Convert a compiler line number with -gline-to-gsline <n>.');
 
 end
 else if TryParseCliValueOpt(Param, '--give-block', I, OptVal) or
@@ -11687,14 +15269,14 @@ begin
 BlockSizeSpecified := True;
 BlockChunkSize := MaxIntVal(1, StrToIntDef(Trim(OptVal), 128));
 end
-else if (Param = '--widen') or (Param = '--back-block') or (Param = '--parent-block') then
+else if CurCliCmd = ccWiden then
 Inc(WidenBlockSteps)
 else if TryParseCliValueOpt(Param, '--widen', I, OptVal) or
 TryParseCliValueOpt(Param, '--back-block', I, OptVal) then
 Inc(WidenBlockSteps, MaxIntVal(1, StrToIntDef(Trim(OptVal), 1)))
-else if (Param <> '') and ((Param[1] = '-') or (Param[1] = '/')) then
+else if (Param <> '') and ((Param[1] = '-')) then
 begin
-WriteLn(ErrOutput, 'Unknown option: ', Param);
+WriteLn(ErrOutput, TAG_ERROR + 'Unknown option: ', Param);
 WriteLn(ErrOutput, '');
 PrintHelp(ErrOutput);
 Halt(1);
@@ -11703,19 +15285,44 @@ else if TargetFile = '' then
 TargetFile := Param;
 Inc(I);
 end;
-if TargetFile = '' then
+if (TargetFile = '') and (Trim(LinesSliceSpec) <> '') then
 begin
-PrintHelp(ErrOutput);
-Halt(1);
+  { -lines <file:a-b> without a trailing target file: default the target
+    to the file named in the slice spec so the command works standalone. }
+  TargetFile := ExtractLinesSliceFile(LinesSliceSpec);
+end;
+if (TargetFile = '') and (not CheckProjectMode) and (not BatchMode) and
+   (JournalCmd = '') then
+begin
+  PrintHelp(ErrOutput);
+  Halt(1);
+end;
+LoadConfig;
+
+
+if CheckProjectMode then
+begin
+  RunCheckProject(CheckProjectPath);
+  Halt(ProjectExitCode);
 end;
 
-if not FileExists(TargetFile) then
+if BatchMode then
 begin
-WriteLn(ErrOutput, 'File not found: ', TargetFile);
-Halt(1);
+  RunBatch(BatchPath, TargetFile);
+  Halt(0);
 end;
 
-  if Options.OutlineMode and (not ReportFilterSet) then
+  if DoInsert and LooksLikeFlagText(InsertFilePath) then
+  begin
+    WriteLn(ErrOutput, TAG_ERROR + 'Insert-file snippet path looks like a flag: ', InsertFilePath);
+    ErrHalt(TAG_ADVICE + 'Use -insert-file <target> <snippet-path> <source-file>; --file is only for -replace-* replacement text.');
+  end;
+if (not FileExists(TargetFile)) and (JournalCmd = '') then
+begin
+ErrHalt(TAG_ERROR + 'File not found: ' + TargetFile);
+end;
+
+if OutlineMode and (not ReportFilterSet) then
 begin
 SetAllReportSections(ReportOpts, False);
 ReportOpts.ShowTree := True;
@@ -11734,9 +15341,6 @@ SetAllReportSections(ReportOpts, False);
 ReportOpts.ShowDiag := True;
 end;
 
-if ClearCacheMode and FileExists(GetCacheFilePath) then
-DeleteFile(GetCacheFilePath);
-
 LazarusProjectFiles := nil;
 if LazarusProject <> '' then
   begin
@@ -11745,6 +15349,15 @@ if LazarusProject <> '' then
     AutoLoadLazarusProjectPaths;
   end;
 LoadAppOptions;
+  if Options.ClearCacheMode and FileExists(GetCacheFilePath) then
+    DeleteFile(GetCacheFilePath);
+  if CfgStrictDefault then Options.StrictMode := True;
+if JournalCmd <> '' then
+begin
+  LoadJournal;
+  EmitJournal;
+  Halt(0);
+end;
 if (not Options.ClearCacheMode) and (not Options.FixIndentMode) and TryLoadAuditCache then
   CacheLoaded := True
 else
@@ -11753,8 +15366,7 @@ begin
   RootIdx := LoadAndLexFile(RootNorm, Options.TargetFile, -1, 0);
   if RootIdx < 0 then
   begin
-    WriteLn(ErrOutput, 'Failed to read file: ', Options.TargetFile);
-    Halt(1);
+    ErrHalt('Failed to read file: ' + Options.TargetFile);
   end;
 
   RootCtx.InInterface := False;
@@ -11778,6 +15390,7 @@ begin
     EmitCoveringGaps(I);
 
   RebuildContainerHierarchy;
+  if VerifyScopeMode then begin EmitVerifyScope; Halt(0); end;
   SaveAuditCache;
 end;
 
@@ -11795,7 +15408,10 @@ if GlobalStmtsMode then
 begin
   BuildGlobalStmtMap;
   if (Trim(GSPathArg) <> '') and (GlobalLineNum < 1) then
+  begin
     GlobalLineNum := FindGSSemanticPathIndex(GSPathArg);
+    if GlobalLineNum < 1 then EmitGSPathAdvice(GSPathArg);
+  end;
   Options.GlobalLineNum := GlobalLineNum;
   EmitGlobalStmts;
   Halt(0);
@@ -11811,6 +15427,7 @@ begin
   Halt(0);
 end;
 BeautifyRootIdx := RootIdx;
+BaselineExitCode := ComputeExitCode;
 
 if StmtListMode then
 begin
@@ -11818,6 +15435,12 @@ begin
   Halt(0);
 end;
 
+  { Only journal commands and journal ops need the journal here; report/search
+    paths skip loading it entirely and AddJournalEntry loads on demand. }
+  if (JournalCmd <> '') or RestoreMode or RewindMode or ReplayMode or UndoEntryMode then
+    LoadJournal;
+  if JournalCmd <> '' then begin EmitJournal; Halt(0); end;
+  if RestoreMode or RewindMode or ReplayMode or UndoEntryMode then begin ApplyJournalOp; Halt(0); end;
 if FragmentEditMode then
   ApplyFragmentEdit;
 if Options.FixIndentMode then ApplyIndentFix;
@@ -11827,12 +15450,31 @@ ResolveBlockEdit;
 ResolveGlobalEdit;
 ResolveGlobalLineEdit;
 ResolveScopedEditTarget;
+if StmtEditMode and (ReplacementFilePath <> '') then
+begin
+  if not ReadEntireFile(ReplacementFilePath, FileText) then
+  begin
+    ErrHalt('Cannot read replacement file: ' + ReplacementFilePath);
+  end;
+  StmtEditText := FileText;
+  InsertFilePath := '';
+end;
 if StmtEditMode then
 begin
+  LastEditTarget := StmtEditTarget;
+  if IsGSPrefix(StmtEditTarget) and (not CfgAllowGSNumber) and (not ForceGSNumber) then
+  begin
+    WriteLn(ErrOutput, TAG_ERROR + 'Bare GS<n> edit targets are disabled by [targets] allow_gs_number=false.');
+    ErrHalt(TAG_ADVICE + 'Use the semantic path printed by -gsline, or pass --use-gs-number to override.');
+  end;
   if (Length(GStmts) = 0) and
      (IsGSPrefix(StmtEditTarget) or (Pos('.', StmtEditTarget) > 0)) then
     BuildGlobalStmtMap;
-  TranslateGSLineTarget(StmtEditTarget, StmtEditIndex);
+  if not TranslateGSLineTarget(StmtEditTarget, StmtEditIndex) then
+  begin
+    WriteLn(ErrOutput, TAG_ERROR + 'GS target not found in current parse: ', StmtEditTarget);
+    ErrHalt(TAG_ADVICE + 'Re-run -gsline after every edit; paths and indices are renumbered on each write.');
+  end;
   ResolveStmtEdit(StmtEditTarget, StmtEditAction, StmtEditText, StmtEditIndex);
 end;
 
@@ -11887,8 +15529,32 @@ end;
 
 ApplyEdit(RootIdx);
 
+  if CompileMode then
+  begin
+    BuildGlobalStmtMap;
+    RunCompileAndMap(Options.TargetFile);
+    Halt(0);
+  end;
+
+  if RenameMode then
+  begin
+    RunRename(RenameOld, RenameNew);
+    Halt(0);
+  end;
+
+  if UsesAddMode or UsesRemoveMode then
+  begin
+    RunUsesEdit(UsesUnit, UsesAddMode);
+    Halt(0);
+  end;
+
 
   RunForwardStage;
 
-  EmitOutputStage;
+  { After an actual edit the result (Written/TARGET/UNDO hint) has already been
+    printed; emitting the full audit report here only floods the output and can
+    hang callers that close the pipe early. Skip it for edit commands. }
+  if not (DoDelete or DoReplace or DoInsert or StmtEditMode or FragmentEditMode or
+          BlockEditMode or FixIndentMode or EditPlanSpecified) then
+    EmitOutputStage;
 end.
